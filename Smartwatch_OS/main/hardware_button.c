@@ -11,6 +11,7 @@
 #include "wifi_app.h"
 #include "phone_link.h"
 #include "display_brightness.h"
+#include "beeper.h"
 #include "apps_hub.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -123,7 +124,10 @@ static void button_task(void *pvParameters) {
             if (!boot_up) {
                 boot_down_ms = now;
                 boot_long_done = false;
-                if (!is_screen_on) {
+                if (beeper_active()) {
+                    beeper_stop();                  // find-my-watch alarm: this press only silences it
+                    boot_swallow = true;
+                } else if (!is_screen_on) {
                     screen_set_on(true);
                     boot_swallow = true;
                 } else {
@@ -210,7 +214,10 @@ static void button_task(void *pvParameters) {
             }
 
             if (pwr_short && !swallow) {
-                if (!is_screen_on) {
+                if (beeper_active()) {
+                    beeper_stop();                  // find-my-watch alarm: this press only silences it
+                    pwr_acc.clicks = 0;
+                } else if (!is_screen_on) {
                     screen_set_on(true);
                     pwr_acc.clicks = 0;
                     pwr_ignore_until = now + DOUBLE_GAP_MS;

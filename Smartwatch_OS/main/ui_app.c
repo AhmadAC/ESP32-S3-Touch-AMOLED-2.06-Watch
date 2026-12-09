@@ -929,6 +929,10 @@ static void br_step_cb(lv_event_t * e) {
     br_apply(brightness_get() + (int)(intptr_t)lv_event_get_user_data(e));
 }
 
+static void br_preset_cb(lv_event_t * e) {
+    br_apply((int)(intptr_t)lv_event_get_user_data(e));
+}
+
 static bool br_finger_down(void) {
     for (lv_indev_t * i = lv_indev_get_next(NULL); i; i = lv_indev_get_next(i)) {
         if (lv_indev_get_type(i) == LV_INDEV_TYPE_POINTER && lv_indev_get_state(i) == LV_INDEV_STATE_PRESSED) return true;
@@ -1007,6 +1011,23 @@ void ui_brightness_screen_show(void) {
     lv_obj_set_style_bg_color(br_slider, lv_color_make(255, 190, 0), LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(br_slider, lv_color_white(), LV_PART_KNOB);
     lv_obj_add_event_cb(br_slider, br_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    // Quick presets: 5 / 50 / 70 / 100 %
+    static const int PRESETS[4] = { 5, 50, 70, 100 };
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t * pb = lv_button_create(br_root);
+        lv_obj_set_size(pb, 84, 54);
+        lv_obj_align(pb, LV_ALIGN_TOP_LEFT, 25 + i * 92, 330);
+        lv_obj_set_style_bg_color(pb, lv_color_make(40, 40, 46), 0);
+        lv_obj_set_style_radius(pb, 27, 0);
+        lv_obj_set_style_shadow_width(pb, 0, 0);
+        lv_obj_t * pl = lv_label_create(pb);
+        lv_label_set_text_fmt(pl, "%d%%", PRESETS[i]);
+        lv_obj_set_style_text_font(pl, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(pl, lv_color_white(), 0);
+        lv_obj_center(pl);
+        lv_obj_add_event_cb(pb, br_preset_cb, LV_EVENT_CLICKED, (void *)(intptr_t)PRESETS[i]);
+    }
 
     int v = brightness_get();
     lv_slider_set_value(br_slider, v, LV_ANIM_OFF);

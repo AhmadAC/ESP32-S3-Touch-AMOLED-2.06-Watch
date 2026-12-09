@@ -44,6 +44,7 @@ static lv_obj_t * img_viewer = NULL;
 
 static i2c_master_dev_handle_t es8311_handle = NULL;
 static volatile bool s_codec_ready = false;
+static volatile bool s_boost = false;      // beeper.c: full volume, ignore mute
 static SemaphoreHandle_t s_i2s_mtx = NULL;
 
 static volatile bool wav_playing = false;
@@ -316,8 +317,8 @@ void init_es8311_codec(uint32_t sample_rate, uint16_t bits_per_sample) {
     es8311_write_reg(0x1C, 0x6A);
     es8311_write_reg(0x37, 0x08);
     
-    es8311_write_reg(0x31, volume_is_muted() ? 0x60 : 0x00);
-    es8311_write_reg(0x32, volume_dac_reg());
+    es8311_write_reg(0x31, (volume_is_muted() && !s_boost) ? 0x60 : 0x00);
+    es8311_write_reg(0x32, s_boost ? VOLUME_DAC_REG_MAX : volume_dac_reg());
     s_codec_ready = true;
     
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -326,8 +327,13 @@ void init_es8311_codec(uint32_t sample_rate, uint16_t bits_per_sample) {
 
 void audio_apply_volume(void) {
     if (!s_codec_ready) return;
-    es8311_write_reg(0x31, volume_is_muted() ? 0x60 : 0x00);
-    es8311_write_reg(0x32, volume_dac_reg());
+    es8311_write_reg(0x31, (volume_is_muted() && !s_boost) ? 0x60 : 0x00);
+    es8311_write_reg(0x32, s_boost ? VOLUME_DAC_REG_MAX : volume_dac_reg());
+}
+
+void audio_boost(bool on) {
+    s_boost = on;
+    audio_apply_volume();                   // no-op until the codec has been initialised
 }
 
 void audio_hw_init(void) {

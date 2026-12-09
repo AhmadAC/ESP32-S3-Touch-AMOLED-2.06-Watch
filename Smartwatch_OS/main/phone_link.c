@@ -6,6 +6,9 @@
 #include "sd_card.h"
 #include "ui_app.h"
 #include "display_brightness.h"
+#include "ancs_client.h"
+#include "ancs_proto.h"
+#include "beeper.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -89,6 +92,7 @@ static int build_status(char *out, size_t max, bool with_key) {
     cJSON_AddStringToObject(j, "wifi", wifi_app_link_state_str());   // off idle connecting ok failed ap
     cJSON_AddBoolToObject(j, "sd", sd_card_is_mounted());
     cJSON_AddNumberToObject(j, "br", brightness_get());                // screen brightness, percent
+    cJSON_AddBoolToObject(j, "beep", beeper_active());                 // find-my-watch alarm is sounding
     if (with_key) cJSON_AddStringToObject(j, "key", s_key);
     char *s = cJSON_PrintUnformatted(j);
     int n = s ? snprintf(out, max, "%s", s) : 0;
@@ -201,6 +205,14 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
             else if (cJSON_IsNumber(rv)) pct = (int)lround(rv->valuedouble * 100.0 / 255.0);
             ok = (pct >= 0) && brightness_set(pct, true);
             if (!ok && from_ble) ble_send_dat_line("ERR", "brightness", false, brightness_supported() ? "Brightness not applied" : "Brightness not supported by this firmware build");
+        } else if (!strcmp(cmd, "beep")) {
+            // {"cmd":"beep","seconds":30}  find-my-watch alarm (default 30 s, max 120 s); {"cmd":"beep_stop"} silences it
+            const cJSON *sv = cJSON_GetObjectItem(j, "seconds");
+            ok = beeper_start(cJSON_IsNumber(sv) && sv->valuedouble > 0 ? (uint32_t)sv->valuedouble : 0);
+            if (!ok && from_ble) ble_send_dat_line("ERR", "beep", false, "Speaker busy");
+        } else if (!strcmp(cmd, "beep_stop")) {
+            beeper_stop();
+            ok = true;
         } else if (!strcmp(cmd, "clock_reload")) {
             if (from_ble) {
                 ok = (xTaskCreate(clock_reload_ble_task, "pl_clock", 6144, NULL, 4, NULL) == pdPASS);
@@ -663,12 +675,21 @@ static int gap_cb(struct ble_gap_event *ev, void *arg);
 
 static void advertise(void) {
     if (s_ble_stopping) return;
+    // Advertising packet: flags + "List of 128-bit Service Solicitation UUIDs" (AD type 0x15) = the ANCS service.
+    // That is how an iPhone learns that this accessory wants notifications (ANCS). Name + our own service UUID
+    // go into the scan response, which iOS merges with the advertisement.
+    static const uint8_t ancs_sol[16] = { ANCS_UUID_SVC_LE };
+    uint8_t ad[3 + 2 + 16];
+    size_t n = 0;
+    ad[n++] = 2;  ad[n++] = 0x01; ad[n++] = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    ad[n++] = 17; ad[n++] = 0x15; memcpy(ad + n, ancs_sol, sizeof(ancs_sol)); n += sizeof(ancs_sol);
+    int rc = ble_gap_adv_set_data(ad, (int)n);
+    if (rc) { ESP_LOGE(TAG, "adv data rc=%d", rc); return; }
     struct ble_hs_adv_fields f; memset(&f, 0, sizeof(f));
-    f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     f.uuids128 = (ble_uuid128_t *)&UUID_SVC; f.num_uuids128 = 1; f.uuids128_is_complete = 1;
     const char *name = "EspWatch"; f.name = (uint8_t *)name; f.name_len = strlen(name); f.name_is_complete = 1;
-    int rc = ble_gap_adv_set_fields(&f);
-    if (rc) { ESP_LOGE(TAG, "adv fields rc=%d", rc); return; }
+    rc = ble_gap_adv_rsp_set_fields(&f);
+    if (rc) { ESP_LOGE(TAG, "scan response rc=%d", rc); return; }
     struct ble_gap_adv_params p; memset(&p, 0, sizeof(p));
     p.conn_mode = BLE_GAP_CONN_MODE_UND; p.disc_mode = BLE_GAP_DISC_MODE_GEN;
     p.itvl_min = BLE_GAP_ADV_ITVL_MS(100); p.itvl_max = BLE_GAP_ADV_ITVL_MS(200);
@@ -678,6 +699,7 @@ static void advertise(void) {
 
 static int gap_cb(struct ble_gap_event *ev, void *arg) {
     (void)arg;
+    ancs_on_gap_event(ev);          // iPhone notifications (ANCS): sees connect / disconnect / encryption / notifications
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
         ESP_LOGI(TAG, "phone %s (status %d)", ev->connect.status == 0 ? "connected" : "failed", ev->connect.status);
@@ -917,6 +939,7 @@ void phone_link_start(void) {
         if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_periodic(t, 30ULL * 1000000ULL);
     }
     load_or_create_key();
+    ancs_init();                               // iPhone notifications (ANCS): history, app list, worker task
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_event, NULL);
     xTaskCreate(wifi_report_task, "pl_wrep", 4096, NULL, 3, &s_wrep_task);
     wifi_app_set_event_cb(on_wifi_event);

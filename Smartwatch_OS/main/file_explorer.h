@@ -23,6 +23,7 @@ bool audio_out_open(uint32_t sample_rate, uint16_t channels, uint16_t bits);   /
 int  audio_out_write(const void *data, size_t bytes);                          // blocking; <0 on error
 void audio_out_close(void);                                                    // amplifier off + I2S clocks stopped
 void audio_out_release(void);                                                  // free the I2S port (recorder needs it)                                                    // amplifier off
+void audio_boost(bool on);               // beeper: speaker at full volume and un-muted until switched off again
 void audio_stop_wav(void);               // stops WAV / test tone playback and waits until it has ended
 
-#endif // FILE_EXPLORER_H
+#endif // FILE_EXPLORER_H

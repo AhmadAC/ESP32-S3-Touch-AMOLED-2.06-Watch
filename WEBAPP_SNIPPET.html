@@ -1,0 +1,33 @@
+<!-- Paste into your EspWatch Link page. Not tested: your HTML was not in the zip.
+     It needs ONE function from your page: sendCmd(obj) - the thing that already sends {"cmd":"time",...} etc. to the
+     watch (BLE write to characteristic ...1002, or POST /api/cmd with X-Link-Key). Rename sendCmd below if yours differs. -->
+<section id="watch-extras">
+  <h3>Brightness</h3>
+  <input id="brSlider" type="range" min="5" max="100" value="100" style="width:100%">
+  <div id="brPresets" style="display:flex;gap:8px;margin-top:8px">
+    <button data-pct="5">5%</button><button data-pct="50">50%</button>
+    <button data-pct="70">70%</button><button data-pct="100">100%</button>
+  </div>
+
+  <h3>Find my watch</h3>
+  <button id="beepBtn">Beep</button>
+  <button id="beepStopBtn">Stop</button>
+</section>
+<script>
+(function () {
+  const slider = document.getElementById('brSlider');
+  const setBr = pct => { slider.value = pct; sendCmd({ cmd: 'brightness', percent: Number(pct) }); };
+  let t = null;                                              // slider drags send many values: slow them down a little
+  slider.addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => setBr(slider.value), 80); });
+  document.querySelectorAll('#brPresets button').forEach(b => b.addEventListener('click', () => setBr(b.dataset.pct)));
+
+  document.getElementById('beepBtn').addEventListener('click', () => sendCmd({ cmd: 'beep', seconds: 30 }));
+  document.getElementById('beepStopBtn').addEventListener('click', () => sendCmd({ cmd: 'beep_stop' }));
+
+  // Optional: the watch status JSON now has "br" (percent, already there) and "beep" (true while the alarm sounds).
+  window.updateWatchExtras = function (status) {
+    if (typeof status.br === 'number') slider.value = status.br;
+    document.getElementById('beepBtn').textContent = status.beep ? 'Beeping...' : 'Beep';
+  };                                                          // call it from wherever you handle the status JSON
+})();
+</script>

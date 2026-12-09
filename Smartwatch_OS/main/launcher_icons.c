@@ -3,6 +3,7 @@
 // Native vector-style home screen. Each app is a rounded tile with a glyph
 // composed of LVGL primitives, so it always renders (no image assets needed).
 #include "launcher_icons.h"
+#include "apps_hub.h"     // apps_open_notify (the Notify icon is wired here, so the call signature stays unchanged)
 #include <stddef.h>
 
 #define ICON_SIZE    130
@@ -14,6 +15,7 @@
 #define LABEL_GAP    10
 #define ROW_3        510
 #define ROW_4        710
+#define ROW_5        910
 #define PANEL_W      410
 #define PANEL_H      502
 
@@ -124,6 +126,16 @@ static void glyph_servo(lv_obj_t * t, lv_color_t tile_col) {
     shape(t, 8, 8, LV_RADIUS_CIRCLE, tile_col, -30, 16);    // screw
 }
 
+static void glyph_notify(lv_obj_t * t, lv_color_t tile_col) {
+    lv_color_t w = lv_color_white();
+    shape(t, 62, 52, 26, w, 0, -8);                         // bell dome
+    shape(t, 80, 12, 6, w, 0, 14);                          // bell rim
+    shape(t, 16, 16, LV_RADIUS_CIRCLE, w, 0, 30);           // clapper
+    shape(t, 10, 12, 5, w, 0, -38);                         // top knob
+    ring(t, 22, 5, w, lv_color_hex(0xFF3B30), LV_OPA_COVER, 26, -26);   // badge
+    (void)tile_col;
+}
+
 // ---- tile + label -----------------------------------------------------------
 
 static void make_app(lv_obj_t * parent, int x, int y, lv_color_t col, const char * name,
@@ -176,10 +188,11 @@ void launcher_icons_create(lv_obj_t * parent,
     make_app(page, COL_RIGHT, ROW_3,      lv_color_hex(0x00897B), "Hand",     glyph_hand,     on_hand);
     make_app(page, COL_LEFT,  ROW_4,      lv_color_hex(0x3949AB), "Car",      glyph_car,      on_car);
     make_app(page, COL_RIGHT, ROW_4,      lv_color_hex(0x00ACC1), "Servo",    glyph_servo,    on_servo);
+    make_app(page, COL_LEFT,  ROW_5,      lv_color_hex(0xFB8C00), "Notify",   glyph_notify,   apps_open_notify);
 
     lv_obj_t * pad = lv_obj_create(page);                   // empty spacer: room to scroll the last row clear
     lv_obj_remove_style_all(pad);
     lv_obj_set_size(pad, 1, 1);
-    lv_obj_set_pos(pad, 0, ROW_4 + ICON_SIZE + LABEL_GAP + 60);
+    lv_obj_set_pos(pad, 0, ROW_5 + ICON_SIZE + LABEL_GAP + 60);
     lv_obj_remove_flag(pad, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }
