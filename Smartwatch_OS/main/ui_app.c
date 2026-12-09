@@ -292,6 +292,10 @@ static uint8_t *clock_font_read(const char *rel, size_t *len, char *msg, size_t 
 // the padding is symmetric, so the digits do not move.
 // ---------------------------------------------------------------------------
 #if LV_USE_SNAPSHOT
+// lv_snapshot_take() returns an lv_draw_buf_t *, but lv_snapshot_free() is declared with lv_image_dsc_t * in some LVGL 9.x versions
+// (both are the same object underneath), so the cast keeps this building on every version.
+#define OUTLINE_SNAP_FREE(s)  lv_snapshot_free((lv_image_dsc_t *)(s))
+
 typedef struct {
     lv_obj_t      *label;     // digits this outline belongs to
     lv_obj_t      *img;       // outline bitmap, kept directly below the label
@@ -324,7 +328,7 @@ static bool outline_build(clock_outline_t *o, int sw, uint32_t sc) {
     const uint8_t *src = (const uint8_t *)snap->data;
     const int R = sw + 1;                                  // distances >= R are "far" (outline alpha is 0 there)
     const size_t n = (size_t)w * (size_t)h;
-    if (w <= 0 || h <= 0 || !src) { lv_snapshot_free(snap); return false; }
+    if (w <= 0 || h <= 0 || !src) { OUTLINE_SNAP_FREE(snap); return false; }
 
     uint8_t  *vd  = (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t  *dc  = (uint8_t *)heap_caps_malloc((size_t)w, MALLOC_CAP_8BIT);
@@ -333,7 +337,7 @@ static bool outline_build(clock_outline_t *o, int sw, uint32_t sc) {
         if (vd) heap_caps_free(vd);
         if (dc) heap_caps_free(dc);
         if (out) heap_caps_free(out);
-        lv_snapshot_free(snap);
+        OUTLINE_SNAP_FREE(snap);
         return false;
     }
 
@@ -384,7 +388,7 @@ static bool outline_build(clock_outline_t *o, int sw, uint32_t sc) {
     }
     heap_caps_free(vd);
     heap_caps_free(dc);
-    lv_snapshot_free(snap);
+    OUTLINE_SNAP_FREE(snap);
 
     // Swap the new bitmap in. The source is cleared first so the image never points at freed memory.
     lv_image_set_src(o->img, NULL);
