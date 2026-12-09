@@ -24,4 +24,12 @@ void ui_full_repaint(void);           // invalidate the whole screen (+ a second
 void ui_user_activity(void);          // reset the screen-off inactivity timer
 void ui_set_input_enabled(bool on);   // enable/disable touch (off while the screen is dark)
 
+// Power-button helpers (hardware_button.c)
+bool ui_is_home_or_clock(void);       // launcher or clock screen with no app / overlay open
+void ui_brightness_screen_show(void); // black screen with brightness slider and +-1 arrows; hides itself 2 s after the last touch
+void ui_brightness_screen_hide(void);
+bool ui_brightness_screen_active(void);
+void ui_charge_screen_show(bool on);  // "screen off" while a charger is attached: charge arc + percentage (touch is disabled)
+bool ui_charge_screen_active(void);
+
 #endif // UI_APP_H

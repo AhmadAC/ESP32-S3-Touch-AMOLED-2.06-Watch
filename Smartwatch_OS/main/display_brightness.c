@@ -79,6 +79,10 @@ bool brightness_set(int percent, bool save) {
     return ok;
 }
 
+void brightness_preview(int percent) {
+    apply(clamp_pct(percent));
+}
+
 void brightness_backlight_on(void) {
     bsp_display_backlight_on();                // the BSP switches the panel on at 100 %
     if (s_pct < BRIGHTNESS_MAX) apply(s_pct);  // ...then bring it back to the chosen level

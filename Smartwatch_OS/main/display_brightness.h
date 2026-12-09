@@ -17,6 +17,7 @@ void brightness_init(void);                 // loads the saved level from NVS (c
 int  brightness_get(void);                  // current level in percent
 bool brightness_set(int percent, bool save);// applies it now; save = remember it (written to flash after ~1.5 s of quiet)
 bool brightness_supported(void);            // false if the board support package has no bsp_display_brightness_set()
+void brightness_preview(int percent);       // applies a level WITHOUT changing or saving the chosen one (dimmed charging screen)
 
 void brightness_backlight_on(void);         // bsp_display_backlight_on() + the saved level
 void brightness_backlight_off(void);        // bsp_display_backlight_off()

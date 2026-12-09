@@ -30,6 +30,7 @@ static const char *TAG = "HW_BUTTON";
 #define PWR_SWALLOW_MS    600
 #define LOW_POWER_POLL_MS 40
 #define MIN_PRESS_MS      25
+#define CHARGE_SCREEN_BRIGHTNESS 25   // % brightness of the charging display (the chosen level is untouched)
 
 volatile bool is_screen_on = true;
 
@@ -42,7 +43,7 @@ static bool deep_idle_ok(void) {
            !apps_busy();
 }
 
-typedef enum { GEST_NONE = 0, GEST_CLICK, GEST_DOUBLE } gesture_t;
+typedef enum { GEST_NONE = 0, GEST_CLICK, GEST_DOUBLE, GEST_TRIPLE } gesture_t;
 
 typedef struct {
     uint8_t  clicks;
@@ -54,12 +55,14 @@ static void acc_add(click_acc_t *a, uint32_t now) {
     a->last_ms = now;
 }
 
-static gesture_t acc_poll(click_acc_t *a, uint32_t now) {
+static gesture_t acc_poll_n(click_acc_t *a, uint32_t now, bool allow_triple) {
     if (a->clicks == 0 || (uint32_t)(now - a->last_ms) < DOUBLE_GAP_MS) return GEST_NONE;
     uint8_t c = a->clicks;
     a->clicks = 0;
+    if (allow_triple && c >= 3) return GEST_TRIPLE;
     return (c >= 2) ? GEST_DOUBLE : GEST_CLICK;
 }
+static gesture_t acc_poll(click_acc_t *a, uint32_t now) { return acc_poll_n(a, now, false); }
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -69,12 +72,20 @@ void screen_set_on(bool on) {
     ui_set_input_enabled(on);
     if (on) {
         low_power_exit();
+        ui_charge_screen_show(false);          // the charging display (screen "off" on a charger) goes away
         ui_full_repaint();
         vTaskDelay(pdMS_TO_TICKS(80));
         brightness_backlight_on();
         ui_user_activity();
     } else {
-        brightness_backlight_off();
+        ui_brightness_screen_hide();
+        if (axp2101_is_vbus_good()) {
+            // On a charger the screen is not really dark: show the charge arc, dimmed (AMOLED, at night).
+            ui_charge_screen_show(true);
+            brightness_preview(CHARGE_SCREEN_BRIGHTNESS);
+        } else {
+            brightness_backlight_off();
+        }
     }
     ESP_LOGI(TAG, "Display %s", on ? "ON" : "OFF");
 }
@@ -100,6 +111,7 @@ static void button_task(void *pvParameters) {
     bool     pwr_hold_checked = false;
     bool     pwr_hold_done = false;
     uint32_t pwr_swallow_until = 0;
+    uint32_t chg_check_ms = 0;
     bool     pwr_swallow_armed = false;
 
     while (1) {
@@ -202,6 +214,11 @@ static void button_task(void *pvParameters) {
                     screen_set_on(true);
                     pwr_acc.clicks = 0;
                     pwr_ignore_until = now + DOUBLE_GAP_MS;
+                } else if (ui_brightness_screen_active()) {
+                    ESP_LOGI(TAG, "Power: click on brightness screen -> display off");
+                    pwr_acc.clicks = 0;
+                    ui_brightness_screen_hide();
+                    screen_set_on(false);
                 } else if ((int32_t)(now - pwr_ignore_until) >= 0) {
                     acc_add(&pwr_acc, now);
                     ui_user_activity();
@@ -227,20 +244,46 @@ static void button_task(void *pvParameters) {
             }
         }
 
-        switch (acc_poll(&pwr_acc, now)) {
+        switch (acc_poll_n(&pwr_acc, now, true)) {
             case GEST_CLICK:
-                ESP_LOGI(TAG, "Power: single click -> back");
-                ui_navigate_back();
+                if (ui_is_home_or_clock()) {
+                    ESP_LOGI(TAG, "Power: single click on home/clock -> display off");
+                    screen_set_on(false);
+                } else {
+                    ESP_LOGI(TAG, "Power: single click -> back");
+                    ui_navigate_back();
+                }
                 break;
             case GEST_DOUBLE:
                 ESP_LOGI(TAG, "Power: double click -> display off");
                 screen_set_on(false);
                 break;
+            case GEST_TRIPLE:
+                ESP_LOGI(TAG, "Power: triple click -> brightness screen");
+                ui_brightness_screen_show();
+                break;
             default:
                 break;
         }
 
-        if (!is_screen_on && !low_power_active() && power_saving_enabled() && deep_idle_ok() && !phone_link_busy()) {
+        // Screen off: follow the charger. Plugged in -> show the charge arc; unplugged -> really dark.
+        if (!is_screen_on && (uint32_t)(now - chg_check_ms) >= 1000) {
+            chg_check_ms = now;
+            bool vbus = axp2101_is_vbus_good();
+            if (vbus && !ui_charge_screen_active()) {
+                low_power_exit();
+                ui_charge_screen_show(true);
+                vTaskDelay(pdMS_TO_TICKS(80));
+                brightness_backlight_on();
+                brightness_preview(CHARGE_SCREEN_BRIGHTNESS);
+            } else if (!vbus && ui_charge_screen_active()) {
+                ui_charge_screen_show(false);
+                brightness_backlight_off();
+            }
+        }
+
+        if (!is_screen_on && !low_power_active() && power_saving_enabled() && deep_idle_ok() && !phone_link_busy() &&
+            !ui_charge_screen_active()) {
             ESP_LOGI(TAG, "Display off and idle -> low-power mode");
             low_power_enter();
         }

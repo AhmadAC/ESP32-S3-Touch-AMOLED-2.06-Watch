@@ -12,6 +12,7 @@
 #include "phone_link.h"
 #include "low_power.h"
 #include "volume.h"
+#include "display_brightness.h"
 #include "display_guard.h"
 #include "verbose_log.h"
 #include "sd_card.h"
@@ -888,6 +889,206 @@ void ui_set_input_enabled(bool on) {
     for (lv_indev_t * i = lv_indev_get_next(NULL); i; i = lv_indev_get_next(i)) {
         lv_indev_enable(i, on);
     }
+    bsp_display_unlock();
+}
+
+// ---------------------------------------------------------------------------
+// Power-button screens: brightness (3 clicks) and the charging display (screen "off" while on a charger)
+// ---------------------------------------------------------------------------
+bool ui_is_home_or_clock(void) {
+    if (!tv || !bsp_display_lock(500)) return false;
+    lv_obj_t * act = lv_tileview_get_tile_active(tv);
+    bool home = (act == tile_clock) || (act == tile_launcher && !ap_overlay && !apps_active());
+    bsp_display_unlock();
+    return home;
+}
+
+// --- brightness screen ---
+#define BR_IDLE_MS 2000
+static lv_obj_t   * br_root = NULL;
+static lv_obj_t   * br_slider = NULL;
+static lv_obj_t   * br_val = NULL;
+static lv_timer_t * br_timer = NULL;
+static uint32_t     br_last_tick = 0;
+
+static void br_apply(int v) {
+    if (v < BRIGHTNESS_MIN) v = BRIGHTNESS_MIN;
+    if (v > BRIGHTNESS_MAX) v = BRIGHTNESS_MAX;
+    brightness_set(v, true);
+    if (br_slider) lv_slider_set_value(br_slider, v, LV_ANIM_OFF);
+    if (br_val) lv_label_set_text_fmt(br_val, "%d%%", v);
+    br_last_tick = lv_tick_get();
+}
+
+static void br_slider_cb(lv_event_t * e) {
+    (void)e;
+    br_apply((int)lv_slider_get_value(br_slider));
+}
+
+static void br_step_cb(lv_event_t * e) {
+    br_apply(brightness_get() + (int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static bool br_finger_down(void) {
+    for (lv_indev_t * i = lv_indev_get_next(NULL); i; i = lv_indev_get_next(i)) {
+        if (lv_indev_get_type(i) == LV_INDEV_TYPE_POINTER && lv_indev_get_state(i) == LV_INDEV_STATE_PRESSED) return true;
+    }
+    return false;
+}
+
+bool ui_brightness_screen_active(void) { return br_root != NULL; }
+
+void ui_brightness_screen_hide(void) {
+    if (!br_root) return;
+    if (!bsp_display_lock(1000)) return;
+    if (br_timer) lv_timer_pause(br_timer);
+    lv_obj_delete(br_root);
+    br_root = NULL; br_slider = NULL; br_val = NULL;
+    bsp_display_unlock();
+}
+
+static void br_timer_cb(lv_timer_t * t) {
+    (void)t;
+    if (!br_root) return;
+    if (br_finger_down()) { br_last_tick = lv_tick_get(); return; }
+    if (lv_tick_elaps(br_last_tick) >= BR_IDLE_MS) {
+        ui_brightness_screen_hide();
+        screen_set_on(false);                       // back to "screen off" (or the charging display)
+    }
+}
+
+static lv_obj_t * br_arrow(lv_obj_t * parent, int x, const char * sym, int delta) {
+    lv_obj_t * b = lv_button_create(parent);
+    lv_obj_set_size(b, 80, 80);
+    lv_obj_align(b, LV_ALIGN_TOP_LEFT, x, 211);
+    lv_obj_set_style_bg_color(b, lv_color_make(40, 40, 46), 0);
+    lv_obj_set_style_radius(b, 40, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_t * l = lv_label_create(b);
+    lv_label_set_text(l, sym);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, br_step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)delta);
+    lv_obj_add_event_cb(b, br_step_cb, LV_EVENT_LONG_PRESSED_REPEAT, (void *)(intptr_t)delta);   // hold = keep nudging
+    return b;
+}
+
+void ui_brightness_screen_show(void) {
+    if (br_root) return;
+    if (!bsp_display_lock(1000)) return;
+    br_root = lv_obj_create(lv_layer_sys());
+    lv_obj_remove_style_all(br_root);
+    lv_obj_set_size(br_root, LCD_H_RES, LCD_V_RES);
+    lv_obj_set_style_bg_color(br_root, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(br_root, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(br_root, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(br_root, LV_OBJ_FLAG_CLICKABLE);              // swallow touches so nothing underneath reacts
+
+    lv_obj_t * title = lv_label_create(br_root);
+    lv_label_set_text(title, "Brightness");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(title, lv_color_make(150, 150, 150), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 110);
+
+    br_val = lv_label_create(br_root);
+    lv_obj_set_style_text_font(br_val, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(br_val, lv_color_white(), 0);
+    lv_obj_align(br_val, LV_ALIGN_TOP_MID, 0, 150);
+
+    br_arrow(br_root, 15, LV_SYMBOL_LEFT, -1);
+    br_arrow(br_root, 315, LV_SYMBOL_RIGHT, +1);
+
+    br_slider = lv_slider_create(br_root);
+    lv_slider_set_range(br_slider, BRIGHTNESS_MIN, BRIGHTNESS_MAX);
+    lv_obj_set_size(br_slider, 200, 18);
+    lv_obj_align(br_slider, LV_ALIGN_TOP_LEFT, 105, 242);
+    lv_obj_set_style_bg_color(br_slider, lv_color_make(50, 50, 56), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(br_slider, lv_color_make(255, 190, 0), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(br_slider, lv_color_white(), LV_PART_KNOB);
+    lv_obj_add_event_cb(br_slider, br_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    int v = brightness_get();
+    lv_slider_set_value(br_slider, v, LV_ANIM_OFF);
+    lv_label_set_text_fmt(br_val, "%d%%", v);
+    br_last_tick = lv_tick_get();
+    if (!br_timer) br_timer = lv_timer_create(br_timer_cb, 100, NULL);
+    lv_timer_resume(br_timer);
+    lv_display_trigger_activity(lv_display_get_default());
+    bsp_display_unlock();
+}
+
+// --- charging display ---
+static lv_obj_t   * ch_root = NULL;
+static lv_obj_t   * ch_arc = NULL;
+static lv_obj_t   * ch_pct = NULL;
+static lv_obj_t   * ch_icon = NULL;
+static lv_timer_t * ch_timer = NULL;
+
+bool ui_charge_screen_active(void) { return ch_root != NULL; }
+
+static void ch_update(void) {
+    if (!ch_root) return;
+    static int last = -1;
+    int p = axp2101_get_gauge_percentage();
+    if (p < 0) p = (last >= 0) ? last : 0;                     // I2C hiccup: keep the last value
+    last = p;
+    lv_color_t col = (p >= 50) ? lv_color_make(0, 220, 90)     // green
+                   : (p >= 20) ? lv_color_make(255, 150, 0)    // orange
+                               : lv_color_make(255, 50, 50);   // red
+    lv_arc_set_value(ch_arc, p);
+    lv_obj_set_style_arc_color(ch_arc, col, LV_PART_INDICATOR);
+    lv_obj_set_style_text_color(ch_icon, col, 0);
+    lv_label_set_text_fmt(ch_pct, "%d%%", p);
+}
+
+static void ch_timer_cb(lv_timer_t * t) { (void)t; ch_update(); }
+
+void ui_charge_screen_show(bool on) {
+    if (on == (ch_root != NULL)) return;
+    if (!bsp_display_lock(1000)) return;
+    if (!on) {
+        if (ch_timer) lv_timer_pause(ch_timer);
+        lv_obj_delete(ch_root);
+        ch_root = NULL; ch_arc = NULL; ch_pct = NULL; ch_icon = NULL;
+        bsp_display_unlock();
+        return;
+    }
+    ch_root = lv_obj_create(lv_layer_sys());
+    lv_obj_remove_style_all(ch_root);
+    lv_obj_set_size(ch_root, LCD_H_RES, LCD_V_RES);
+    lv_obj_set_style_bg_color(ch_root, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(ch_root, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(ch_root, LV_OBJ_FLAG_SCROLLABLE);
+
+    ch_arc = lv_arc_create(ch_root);
+    lv_obj_set_size(ch_arc, 330, 330);
+    lv_obj_center(ch_arc);
+    lv_arc_set_rotation(ch_arc, 270);                          // start at 12 o'clock
+    lv_arc_set_bg_angles(ch_arc, 0, 360);
+    lv_arc_set_range(ch_arc, 0, 100);
+    lv_obj_remove_style(ch_arc, NULL, LV_PART_KNOB);
+    lv_obj_remove_flag(ch_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(ch_arc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(ch_arc, 0, 0);
+    lv_obj_set_style_arc_width(ch_arc, 24, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(ch_arc, lv_color_make(34, 34, 38), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(ch_arc, 24, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(ch_arc, true, LV_PART_INDICATOR);
+
+    ch_icon = lv_label_create(ch_root);
+    lv_label_set_text(ch_icon, LV_SYMBOL_CHARGE);
+    lv_obj_set_style_text_font(ch_icon, &lv_font_montserrat_32, 0);
+    lv_obj_align(ch_icon, LV_ALIGN_CENTER, 0, -38);
+
+    ch_pct = lv_label_create(ch_root);
+    lv_obj_set_style_text_font(ch_pct, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(ch_pct, lv_color_white(), 0);
+    lv_obj_align(ch_pct, LV_ALIGN_CENTER, 0, 18);
+
+    ch_update();
+    if (!ch_timer) ch_timer = lv_timer_create(ch_timer_cb, 1000, NULL);
+    lv_timer_resume(ch_timer);
     bsp_display_unlock();
 }
 

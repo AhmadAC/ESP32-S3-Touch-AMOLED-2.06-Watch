@@ -2,7 +2,9 @@
 //
 // Controls (two physical buttons):
 //   POWER (AXP2101 key)
-//     display on : 1 quick click  -> previous page / go back
+//     display on : 1 quick click  -> display off on the home / clock screen, otherwise previous page / go back
+//                  3 quick clicks -> brightness screen (slider + arrows); back to display off 2 s after the last touch
+//     display off on a charger: dimmed charging screen (arc + percentage) instead of a dark panel
 //                  2 quick clicks -> display off
 //                  hold 0.5 s while a song is playing -> display off, the song keeps playing
 //                      (when the playlist has ended and the display is off the watch enters low-power
