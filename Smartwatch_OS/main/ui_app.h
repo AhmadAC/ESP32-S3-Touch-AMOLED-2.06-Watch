@@ -3,6 +3,7 @@
 #define UI_APP_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include "lvgl.h"
 
 extern lv_obj_t * tile_tools;
@@ -12,6 +13,9 @@ void build_ui(void);
 void trigger_return_home(void);
 bool ui_is_camera_active(void);       // true while the camera tile is visible
 void ui_reload_watchface(void);       // loads /sdcard/watchface.jpg (.png) onto the clock tile
+// Re-reads /sdcard/CLOCK.JSN (font, colour, size, position of the hour/minute digits) and applies it.
+// Safe from any task except the LVGL task. Returns false and fills msg when something could not be applied.
+bool ui_reload_clock_style(char *msg, size_t msg_len);
 
 // Used by the physical buttons (hardware_button.c). All of them take the LVGL lock themselves.
 void ui_navigate_back(void);          // one level back: viewer -> folder -> app -> launcher

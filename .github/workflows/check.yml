@@ -86,6 +86,7 @@ jobs:
           CONFIG_BT_NIMBLE_GAP_SERVICE=y
           CONFIG_LV_FONT_MONTSERRAT_20=y
           CONFIG_LV_FONT_MONTSERRAT_32=y
+          CONFIG_LV_USE_TINY_TTF=y
           CONFIG_PARTITION_TABLE_CUSTOM=y
           CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
           CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
@@ -132,7 +133,7 @@ jobs:
                       CONFIG_FREERTOS_USE_TRACE_FACILITY=y \
                       CONFIG_PM_ENABLE=y CONFIG_FREERTOS_USE_TICKLESS_IDLE=y \
                       CONFIG_LV_USE_LOG=y CONFIG_LV_LOG_LEVEL_WARN=y CONFIG_LV_LOG_PRINTF=y \
-                      CONFIG_LV_USE_TJPGD=n "$@"
+                      CONFIG_LV_USE_TJPGD=n CONFIG_LV_USE_TINY_TTF=y "$@"
             idf.py reconfigure 2>&1 | tee -a "$LOG" || fail_with_summary "idf.py reconfigure"
           }
           check_cfg() {

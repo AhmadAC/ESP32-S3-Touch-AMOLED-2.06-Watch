@@ -19,6 +19,7 @@
 #include "esp_heap_caps.h"
 #include "nvs.h"
 #include "lvgl.h"
+#include "cJSON.h"
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -172,10 +173,172 @@ void ui_reload_watchface(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Clock style: font / colour / size / position of the hour and minute digits.
+// Written by the phone app (EspWatch Link -> Clock style) to /sdcard/CLOCK.JSN:
+//   {"v":1,"font":"builtin"|"FONTS/NAME.TTF","size":160,"hc":"0096FF","mc":"FFFFFF","hx":0,"hy":-110,"mx":0,"my":110}
+// hx/hy/mx/my are offsets of each label's centre from the screen centre (same as lv_obj_align CENTER).
+// The compiled-in arial_160 only exists at 160 px ("builtin"). Any other font/size is rendered at run time by
+// LVGL TinyTTF from a plain TrueType file that is read into PSRAM. Needs CONFIG_LV_USE_TINY_TTF=y.
+// ---------------------------------------------------------------------------
+#define CLOCK_CFG_PATH   SD_MOUNT_POINT "/CLOCK.JSN"
+#define CLOCK_FONT_MAX   (3u * 1024u * 1024u)
+#define CLOCK_SIZE_MIN   40
+#define CLOCK_SIZE_MAX   320
+
+typedef struct {
+    char     font[48];      // "" = built-in, otherwise a path relative to the SD root, e.g. "FONTS/ARIALNB.TTF"
+    int      size;
+    uint32_t hc, mc;        // 0xRRGGBB
+    int      hx, hy, mx, my;
+} clock_style_t;
+
+static lv_font_t * s_clock_font = NULL;       // TinyTTF font the clock labels use right now (NULL = built-in)
+static uint8_t   * s_clock_font_data = NULL;  // its TTF bytes (TinyTTF keeps a pointer, it does not copy)
+
+static void clock_msg(char *msg, size_t n, const char *text) {
+    if (msg && n) snprintf(msg, n, "%s", text);
+}
+
+static int clock_json_int(const cJSON *j, const char *key, int def, int lo, int hi) {
+    const cJSON *v = cJSON_GetObjectItem(j, key);
+    if (!cJSON_IsNumber(v)) return def;
+    double x = v->valuedouble;
+    if (x < lo) x = lo;
+    if (x > hi) x = hi;
+    return (int)x;
+}
+
+static uint32_t clock_json_color(const cJSON *j, const char *key, uint32_t def) {
+    const cJSON *v = cJSON_GetObjectItem(j, key);
+    if (!cJSON_IsString(v) || strlen(v->valuestring) != 6) return def;
+    char *end = NULL;
+    unsigned long c = strtoul(v->valuestring, &end, 16);
+    return (end && *end == '\0') ? (uint32_t)c : def;
+}
+
+// No file = defaults (the original look). A file that exists but is broken = error, nothing is changed.
+static bool clock_style_load(clock_style_t *s, char *msg, size_t msg_len) {
+    memset(s, 0, sizeof(*s));
+    s->size = 160; s->hc = 0x0096FF; s->mc = 0xFFFFFF; s->hy = -110; s->my = 110;
+
+    struct stat st;
+    if (stat(CLOCK_CFG_PATH, &st) != 0 || S_ISDIR(st.st_mode)) return true;
+    if (st.st_size <= 0 || st.st_size > 2048) { clock_msg(msg, msg_len, "CLOCK.JSN has a bad size"); return false; }
+
+    char *txt = (char *)malloc((size_t)st.st_size + 1);
+    if (!txt) { clock_msg(msg, msg_len, "Out of memory"); return false; }
+    FILE *f = fopen(CLOCK_CFG_PATH, "rb");
+    size_t n = f ? fread(txt, 1, (size_t)st.st_size, f) : 0;
+    if (f) fclose(f);
+    txt[n] = '\0';
+    cJSON *j = cJSON_ParseWithLength(txt, n);
+    free(txt);
+    if (!j) { clock_msg(msg, msg_len, "CLOCK.JSN is not valid JSON"); return false; }
+
+    const cJSON *fo = cJSON_GetObjectItem(j, "font");
+    if (cJSON_IsString(fo) && strcmp(fo->valuestring, "builtin") != 0) {
+        const char *p = fo->valuestring;
+        if (!p[0] || strlen(p) >= sizeof(s->font) || p[0] == '/' || strstr(p, "..")) {
+            cJSON_Delete(j);
+            clock_msg(msg, msg_len, "Bad font path in CLOCK.JSN");
+            return false;
+        }
+        snprintf(s->font, sizeof(s->font), "%s", p);
+    }
+    s->size = clock_json_int(j, "size", 160, CLOCK_SIZE_MIN, CLOCK_SIZE_MAX);
+    s->hc = clock_json_color(j, "hc", s->hc);
+    s->mc = clock_json_color(j, "mc", s->mc);
+    s->hx = clock_json_int(j, "hx", 0, -LCD_H_RES, LCD_H_RES);
+    s->hy = clock_json_int(j, "hy", -110, -LCD_V_RES, LCD_V_RES);
+    s->mx = clock_json_int(j, "mx", 0, -LCD_H_RES, LCD_H_RES);
+    s->my = clock_json_int(j, "my", 110, -LCD_V_RES, LCD_V_RES);
+    cJSON_Delete(j);
+    return true;
+}
+
+// Reads the TTF into PSRAM. Slow (SD), so it runs before the LVGL lock is taken.
+static uint8_t *clock_font_read(const char *rel, size_t *len, char *msg, size_t msg_len) {
+    char path[96];
+    snprintf(path, sizeof(path), "%s/%s", SD_MOUNT_POINT, rel);
+    struct stat st;
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode)) { clock_msg(msg, msg_len, "Font file not found on the SD card"); return NULL; }
+    if (st.st_size < 64 || (size_t)st.st_size > CLOCK_FONT_MAX) { clock_msg(msg, msg_len, "Font file size not supported (max 3 MB)"); return NULL; }
+    uint8_t *buf = (uint8_t *)heap_caps_malloc((size_t)st.st_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { clock_msg(msg, msg_len, "Not enough memory for the font"); return NULL; }
+    FILE *f = fopen(path, "rb");
+    size_t got = f ? fread(buf, 1, (size_t)st.st_size, f) : 0;
+    if (f) fclose(f);
+    if (got != (size_t)st.st_size) { heap_caps_free(buf); clock_msg(msg, msg_len, "Could not read the font file"); return NULL; }
+    *len = got;
+    return buf;
+}
+
+bool ui_reload_clock_style(char *msg, size_t msg_len) {
+    clock_msg(msg, msg_len, "");
+    if (!label_clock_hours || !label_clock_minutes) { clock_msg(msg, msg_len, "Clock screen not ready"); return false; }
+    if (!(sd_card_is_mounted() || sd_card_mount())) { clock_msg(msg, msg_len, "SD card not mounted"); return false; }
+
+    clock_style_t cs;
+    if (!clock_style_load(&cs, msg, msg_len)) return false;
+
+    bool ok = true;
+    uint8_t *buf = NULL;
+    size_t buf_len = 0;
+    if (cs.font[0]) {
+#if LV_USE_TINY_TTF
+        buf = clock_font_read(cs.font, &buf_len, msg, msg_len);
+        if (!buf) ok = false;                       // fall back to the built-in font, still apply colour/position
+#else
+        clock_msg(msg, msg_len, "Firmware built without CONFIG_LV_USE_TINY_TTF");
+        ok = false;
+#endif
+    }
+
+    if (!bsp_display_lock(2000)) {
+        if (buf) heap_caps_free(buf);
+        clock_msg(msg, msg_len, "Display busy, try again");
+        return false;
+    }
+
+    lv_font_t *nf = NULL;
+#if LV_USE_TINY_TTF
+    if (buf) {
+        nf = lv_tiny_ttf_create_data(buf, buf_len, cs.size);
+        if (!nf) { clock_msg(msg, msg_len, "Font rejected: use a plain TrueType (.ttf) file"); ok = false; }
+    }
+#endif
+    const lv_font_t *use = nf ? nf : &arial_160;
+    lv_obj_set_style_text_font(label_clock_hours, use, 0);
+    lv_obj_set_style_text_font(label_clock_minutes, use, 0);
+    lv_obj_set_style_text_color(label_clock_hours, lv_color_hex(cs.hc), 0);
+    lv_obj_set_style_text_color(label_clock_minutes, lv_color_hex(cs.mc), 0);
+    lv_obj_align(label_clock_hours, LV_ALIGN_CENTER, cs.hx, cs.hy);
+    lv_obj_align(label_clock_minutes, LV_ALIGN_CENTER, cs.mx, cs.my);
+
+    // The labels no longer reference the previous font, and the LVGL lock keeps the renderer away from it.
+    lv_font_t *old = s_clock_font;
+    uint8_t *old_data = s_clock_font_data;
+    s_clock_font = nf;
+    s_clock_font_data = nf ? buf : NULL;
+#if LV_USE_TINY_TTF
+    if (old) lv_tiny_ttf_destroy(old);
+#endif
+    if (tile_clock) lv_obj_invalidate(tile_clock);
+    bsp_display_unlock();
+
+    if (old_data) heap_caps_free(old_data);
+    if (buf && !nf) heap_caps_free(buf);
+    ESP_LOGI("UI", "Clock style applied: font=%s size=%d%s", cs.font[0] ? cs.font : "builtin", cs.size, ok ? "" : " (with errors)");
+    return ok;
+}
+
 static void watchface_boot_task(void *arg) {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(300));
     ui_reload_watchface();
+    char m[96];
+    if (!ui_reload_clock_style(m, sizeof(m))) ESP_LOGW("UI", "Clock style not applied: %s", m);
     vTaskDelete(NULL);
 }
 
@@ -1061,6 +1224,6 @@ void build_ui(void) {
 
     lv_obj_set_tile(tv, tile_launcher, LV_ANIM_OFF);
     lv_timer_create(hardware_poll_timer_cb, 50, NULL);
-    xTaskCreate(watchface_boot_task, "wf_boot", 4096, NULL, 2, NULL);
+    xTaskCreate(watchface_boot_task, "wf_boot", 8192, NULL, 2, NULL);
 }
 

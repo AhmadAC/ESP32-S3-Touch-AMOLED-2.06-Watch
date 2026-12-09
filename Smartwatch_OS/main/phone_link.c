@@ -161,6 +161,15 @@ static void wifi_scan_ble_task(void *arg) {
     vTaskDelete(NULL);
 }
 
+// Re-reads /sdcard/CLOCK.JSN on the watch. Runs off the NimBLE host task: it reads the SD card and waits for the display lock.
+static void clock_reload_ble_task(void *arg) {
+    (void)arg;
+    char m[96];
+    bool ok = ui_reload_clock_style(m, sizeof(m));
+    ble_send_dat_line("OK", "clock_reload", ok, m[0] ? m : NULL);
+    vTaskDelete(NULL);
+}
+
 static bool exec_command(const char *buf, size_t len, bool from_ble) {
     cJSON *j = cJSON_ParseWithLength(buf, len);
     if (!j) { ESP_LOGW(TAG, "bad json"); return false; }
@@ -181,6 +190,14 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
         } else if (!strcmp(cmd, "wf_clear")) {
             ok = pl_sd_clear_watchface();
             if (from_ble) ble_send_dat_line("OK", "wf_clear", ok, ok ? NULL : "SD not mounted");
+        } else if (!strcmp(cmd, "clock_reload")) {
+            if (from_ble) {
+                ok = (xTaskCreate(clock_reload_ble_task, "pl_clock", 6144, NULL, 4, NULL) == pdPASS);
+                if (!ok) ble_send_dat_line("ERR", "clock_reload", false, "Busy");
+            } else {
+                char m[96];
+                ok = ui_reload_clock_style(m, sizeof(m));
+            }
         } else if (from_ble && !strcmp(cmd, "wifi_scan")) {
             ok = (xTaskCreate(wifi_scan_ble_task, "pl_wscan", 4096, NULL, 4, NULL) == pdPASS);
             if (!ok) ble_send_dat_line("ERR", "wifi_scan", false, "Busy");
