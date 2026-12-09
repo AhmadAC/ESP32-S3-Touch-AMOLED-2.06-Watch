@@ -5,11 +5,13 @@
 #include "battery.h"
 #include "sd_card.h"
 #include "ui_app.h"
+#include "display_brightness.h"
 
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
+#include <math.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -86,6 +88,7 @@ static int build_status(char *out, size_t max, bool with_key) {
     cJSON_AddStringToObject(j, "ip", ip);
     cJSON_AddStringToObject(j, "wifi", wifi_app_link_state_str());   // off idle connecting ok failed ap
     cJSON_AddBoolToObject(j, "sd", sd_card_is_mounted());
+    cJSON_AddNumberToObject(j, "br", brightness_get());                // screen brightness, percent
     if (with_key) cJSON_AddStringToObject(j, "key", s_key);
     char *s = cJSON_PrintUnformatted(j);
     int n = s ? snprintf(out, max, "%s", s) : 0;
@@ -190,6 +193,14 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
         } else if (!strcmp(cmd, "wf_clear")) {
             ok = pl_sd_clear_watchface();
             if (from_ble) ble_send_dat_line("OK", "wf_clear", ok, ok ? NULL : "SD not mounted");
+        } else if (!strcmp(cmd, "brightness")) {
+            // {"cmd":"brightness","value":0-255}  (what the phone app sends)  or  {"cmd":"brightness","percent":5-100}
+            const cJSON *pv = cJSON_GetObjectItem(j, "percent"), *rv = cJSON_GetObjectItem(j, "value");
+            int pct = -1;
+            if (cJSON_IsNumber(pv)) pct = (int)lround(pv->valuedouble);
+            else if (cJSON_IsNumber(rv)) pct = (int)lround(rv->valuedouble * 100.0 / 255.0);
+            ok = (pct >= 0) && brightness_set(pct, true);
+            if (!ok && from_ble) ble_send_dat_line("ERR", "brightness", false, brightness_supported() ? "Brightness not applied" : "Brightness not supported by this firmware build");
         } else if (!strcmp(cmd, "clock_reload")) {
             if (from_ble) {
                 ok = (xTaskCreate(clock_reload_ble_task, "pl_clock", 6144, NULL, 4, NULL) == pdPASS);

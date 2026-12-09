@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
+#include <math.h>
 #include <sys/stat.h>
 #include <stdint.h>
 #include <time.h>
@@ -176,7 +177,8 @@ void ui_reload_watchface(void) {
 // ---------------------------------------------------------------------------
 // Clock style: font / colour / size / position of the hour and minute digits.
 // Written by the phone app (EspWatch Link -> Clock style) to /sdcard/CLOCK.JSN:
-//   {"v":1,"font":"builtin"|"FONTS/NAME.TTF","size":160,"hc":"0096FF","mc":"FFFFFF","hx":0,"hy":-110,"mx":0,"my":110}
+//   {"v":1,"font":"builtin"|"FONTS/NAME.TTF","size":160,"hc":"0096FF","mc":"FFFFFF","sw":2,"sc":"000000","hx":0,"hy":-110,"mx":0,"my":110}
+// sw = outline (stroke) width of the digits in px, 0 = none; sc = outline colour. Missing sw = no outline.
 // hx/hy/mx/my are offsets of each label's centre from the screen centre (same as lv_obj_align CENTER).
 // The compiled-in arial_160 only exists at 160 px ("builtin"). Any other font/size is rendered at run time by
 // LVGL TinyTTF from a plain TrueType file that is read into PSRAM. Needs CONFIG_LV_USE_TINY_TTF=y.
@@ -185,11 +187,14 @@ void ui_reload_watchface(void) {
 #define CLOCK_FONT_MAX   (3u * 1024u * 1024u)
 #define CLOCK_SIZE_MIN   40
 #define CLOCK_SIZE_MAX   320
+#define CLOCK_SW_MAX     12
 
 typedef struct {
     char     font[48];      // "" = built-in, otherwise a path relative to the SD root, e.g. "FONTS/ARIALNB.TTF"
     int      size;
     uint32_t hc, mc;        // 0xRRGGBB
+    int      sw;            // outline width in px (0 = none)
+    uint32_t sc;            // outline colour 0xRRGGBB
     int      hx, hy, mx, my;
 } clock_style_t;
 
@@ -221,6 +226,7 @@ static uint32_t clock_json_color(const cJSON *j, const char *key, uint32_t def) 
 static bool clock_style_load(clock_style_t *s, char *msg, size_t msg_len) {
     memset(s, 0, sizeof(*s));
     s->size = 160; s->hc = 0x0096FF; s->mc = 0xFFFFFF; s->hy = -110; s->my = 110;
+    s->sw = 0; s->sc = 0x000000;
 
     struct stat st;
     if (stat(CLOCK_CFG_PATH, &st) != 0 || S_ISDIR(st.st_mode)) return true;
@@ -249,6 +255,8 @@ static bool clock_style_load(clock_style_t *s, char *msg, size_t msg_len) {
     s->size = clock_json_int(j, "size", 160, CLOCK_SIZE_MIN, CLOCK_SIZE_MAX);
     s->hc = clock_json_color(j, "hc", s->hc);
     s->mc = clock_json_color(j, "mc", s->mc);
+    s->sw = clock_json_int(j, "sw", 0, 0, CLOCK_SW_MAX);
+    s->sc = clock_json_color(j, "sc", s->sc);
     s->hx = clock_json_int(j, "hx", 0, -LCD_H_RES, LCD_H_RES);
     s->hy = clock_json_int(j, "hy", -110, -LCD_V_RES, LCD_V_RES);
     s->mx = clock_json_int(j, "mx", 0, -LCD_H_RES, LCD_H_RES);
@@ -273,6 +281,163 @@ static uint8_t *clock_font_read(const char *rel, size_t *len, char *msg, size_t 
     *len = got;
     return buf;
 }
+
+// ---------------------------------------------------------------------------
+// Digit outline (stroke).
+// LVGL has no text-outline style, so each digit label gets a second object behind it: a bitmap of the label's
+// own rendering (lv_snapshot_take) whose alpha is grown by `sw` px (exact circular dilation, anti-aliased edge)
+// and filled with the outline colour. The label is drawn on top, so the outline shows around the digits only.
+// The bitmap is rebuilt only when the text or the style changes (once a minute), so swiping tiles stays cheap.
+// Needs CONFIG_LV_USE_SNAPSHOT=y. The label gets `sw` px padding so the outline has room outside the glyphs;
+// the padding is symmetric, so the digits do not move.
+// ---------------------------------------------------------------------------
+#if LV_USE_SNAPSHOT
+typedef struct {
+    lv_obj_t      *label;     // digits this outline belongs to
+    lv_obj_t      *img;       // outline bitmap, kept directly below the label
+    uint32_t      *pix;       // ARGB8888 pixels (PSRAM)
+    lv_image_dsc_t dsc;
+    char           text[8];   // text / style the bitmap was built for
+    int            sw;
+    uint32_t       sc;
+} clock_outline_t;
+
+static clock_outline_t s_ol[2];          // 0 = hours, 1 = minutes
+static int      s_ol_sw = 0;             // requested outline (0 = off)
+static uint32_t s_ol_sc = 0;
+
+static void outline_drop(clock_outline_t *o) {
+    if (o->img) { lv_obj_delete(o->img); o->img = NULL; }
+    if (o->pix) { heap_caps_free(o->pix); o->pix = NULL; }
+    o->text[0] = '\0';
+    o->sw = 0;
+}
+
+// Renders the label to a bitmap and builds the outline bitmap from its alpha channel. LVGL lock held.
+static bool outline_build(clock_outline_t *o, int sw, uint32_t sc) {
+    lv_obj_update_layout(o->label);
+    lv_draw_buf_t *snap = lv_snapshot_take(o->label, LV_COLOR_FORMAT_ARGB8888);
+    if (!snap) return false;
+
+    const int w = (int)snap->header.w, h = (int)snap->header.h;
+    const size_t stride = snap->header.stride;
+    const uint8_t *src = (const uint8_t *)snap->data;
+    const int R = sw + 1;                                  // distances >= R are "far" (outline alpha is 0 there)
+    const size_t n = (size_t)w * (size_t)h;
+    if (w <= 0 || h <= 0 || !src) { lv_snapshot_free(snap); return false; }
+
+    uint8_t  *vd  = (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t  *dc  = (uint8_t *)heap_caps_malloc((size_t)w, MALLOC_CAP_8BIT);
+    uint32_t *out = (uint32_t *)heap_caps_aligned_alloc(64, n * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!vd || !dc || !out) {
+        if (vd) heap_caps_free(vd);
+        if (dc) heap_caps_free(dc);
+        if (out) heap_caps_free(out);
+        lv_snapshot_free(snap);
+        return false;
+    }
+
+    // Pass 1: vertical distance (capped at R) from every pixel to the nearest glyph pixel (alpha >= 128) in its column.
+    // Done row by row (top-down, then bottom-up) so the PSRAM is read sequentially.
+    memset(dc, R, (size_t)w);
+    for (int y = 0; y < h; y++) {
+        const uint8_t *srow = src + (size_t)y * stride;
+        uint8_t *vrow = vd + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            if (srow[x * 4 + 3] >= 128) dc[x] = 0; else if (dc[x] < R) dc[x]++;
+            vrow[x] = dc[x];
+        }
+    }
+    memset(dc, R, (size_t)w);
+    for (int y = h - 1; y >= 0; y--) {
+        const uint8_t *srow = src + (size_t)y * stride;
+        uint8_t *vrow = vd + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            if (srow[x * 4 + 3] >= 128) dc[x] = 0; else if (dc[x] < R) dc[x]++;
+            if (dc[x] < vrow[x]) vrow[x] = dc[x];
+        }
+    }
+
+    // Pass 2: exact euclidean distance = min over dx of dx^2 + vertical^2, then distance -> alpha (1 px soft edge).
+    uint8_t alut[(CLOCK_SW_MAX + 1) * (CLOCK_SW_MAX + 1) + 1];
+    const int maxd2 = R * R;
+    for (int i = 0; i <= maxd2; i++) {
+        float a = (float)sw + 0.5f - sqrtf((float)i);
+        alut[i] = (a <= 0.0f) ? 0 : (a >= 1.0f) ? 255 : (uint8_t)(a * 255.0f + 0.5f);
+    }
+    const uint32_t rgb = sc & 0xFFFFFFu;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *vrow = vd + (size_t)y * w;
+        uint32_t *orow = out + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            int best = maxd2 + 1;
+            const int x0 = (x - R < 0) ? -x : -R;
+            const int x1 = (x + R >= w) ? (w - 1 - x) : R;
+            for (int dx = x0; dx <= x1; dx++) {
+                const int v = vrow[x + dx];
+                const int d2 = dx * dx + v * v;
+                if (d2 < best) best = d2;
+            }
+            const uint8_t a = (best <= maxd2) ? alut[best] : 0;
+            orow[x] = a ? (((uint32_t)a << 24) | rgb) : 0u;
+        }
+    }
+    heap_caps_free(vd);
+    heap_caps_free(dc);
+    lv_snapshot_free(snap);
+
+    // Swap the new bitmap in. The source is cleared first so the image never points at freed memory.
+    lv_image_set_src(o->img, NULL);
+    if (o->pix) heap_caps_free(o->pix);
+    o->pix = out;
+    memset(&o->dsc, 0, sizeof(o->dsc));
+    o->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    o->dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
+    o->dsc.header.w = (uint32_t)w;
+    o->dsc.header.h = (uint32_t)h;
+    o->dsc.header.stride = (uint32_t)w * 4u;
+    o->dsc.data_size = (uint32_t)(n * 4u);
+    o->dsc.data = (const uint8_t *)o->pix;
+    lv_image_set_src(o->img, &o->dsc);
+    lv_obj_set_size(o->img, w, h);
+    lv_obj_align_to(o->img, o->label, LV_ALIGN_CENTER, 0, 0);
+    return true;
+}
+
+// Brings both outlines in line with s_ol_sw / s_ol_sc and the current digits. LVGL lock held.
+// force = rebuild even if text and style look unchanged (font, size or position changed).
+static bool clock_outline_refresh(bool force) {
+    bool ok = true;
+    lv_obj_t *lbl[2] = { label_clock_hours, label_clock_minutes };
+    for (int i = 0; i < 2; i++) {
+        clock_outline_t *o = &s_ol[i];
+        o->label = lbl[i];
+        if (!o->label) continue;
+        if (s_ol_sw <= 0) { outline_drop(o); continue; }
+
+        const char *t = lv_label_get_text(o->label);
+        if (!t) t = "";
+        if (!force && o->pix && o->sw == s_ol_sw && o->sc == s_ol_sc && strcmp(o->text, t) == 0) continue;
+
+        if (!o->img) {
+            o->img = lv_image_create(lv_obj_get_parent(o->label));
+            lv_obj_remove_flag(o->img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_move_to_index(o->img, lv_obj_get_index(o->label));      // directly below its digits
+        }
+        if (outline_build(o, s_ol_sw, s_ol_sc)) {
+            o->sw = s_ol_sw; o->sc = s_ol_sc;
+            snprintf(o->text, sizeof(o->text), "%s", t);
+        } else {
+            ESP_LOGW("UI", "Clock outline not built (out of memory?)");
+            outline_drop(o);
+            ok = false;
+        }
+    }
+    return ok;
+}
+#else
+static bool clock_outline_refresh(bool force) { (void)force; return true; }
+#endif
 
 bool ui_reload_clock_style(char *msg, size_t msg_len) {
     clock_msg(msg, msg_len, "");
@@ -313,8 +478,20 @@ bool ui_reload_clock_style(char *msg, size_t msg_len) {
     lv_obj_set_style_text_font(label_clock_minutes, use, 0);
     lv_obj_set_style_text_color(label_clock_hours, lv_color_hex(cs.hc), 0);
     lv_obj_set_style_text_color(label_clock_minutes, lv_color_hex(cs.mc), 0);
+#if LV_USE_SNAPSHOT
+    // Padding = outline width gives the outline room outside the glyphs; it is symmetric, so the digits stay put.
+    lv_obj_set_style_pad_all(label_clock_hours, cs.sw, 0);
+    lv_obj_set_style_pad_all(label_clock_minutes, cs.sw, 0);
+#endif
     lv_obj_align(label_clock_hours, LV_ALIGN_CENTER, cs.hx, cs.hy);
     lv_obj_align(label_clock_minutes, LV_ALIGN_CENTER, cs.mx, cs.my);
+#if LV_USE_SNAPSHOT
+    s_ol_sw = cs.sw;
+    s_ol_sc = cs.sc;
+    if (!clock_outline_refresh(true)) { clock_msg(msg, msg_len, "Not enough memory for the outline"); ok = false; }
+#else
+    if (cs.sw > 0) { clock_msg(msg, msg_len, "Firmware built without CONFIG_LV_USE_SNAPSHOT (no outline)"); ok = false; }
+#endif
 
     // The labels no longer reference the previous font, and the LVGL lock keeps the renderer away from it.
     lv_font_t *old = s_clock_font;
@@ -329,7 +506,7 @@ bool ui_reload_clock_style(char *msg, size_t msg_len) {
 
     if (old_data) heap_caps_free(old_data);
     if (buf && !nf) heap_caps_free(buf);
-    ESP_LOGI("UI", "Clock style applied: font=%s size=%d%s", cs.font[0] ? cs.font : "builtin", cs.size, ok ? "" : " (with errors)");
+    ESP_LOGI("UI", "Clock style applied: font=%s size=%d outline=%d%s", cs.font[0] ? cs.font : "builtin", cs.size, cs.sw, ok ? "" : " (with errors)");
     return ok;
 }
 
@@ -913,8 +1090,15 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
 
     time_t now; struct tm timeinfo; time(&now); localtime_r(&now, &timeinfo);
     char h[8], m[8]; snprintf(h, sizeof(h), "%d", timeinfo.tm_hour); snprintf(m, sizeof(m), "%02d", timeinfo.tm_min);
-    if (label_clock_hours) lv_label_set_text(label_clock_hours, h);
-    if (label_clock_minutes) lv_label_set_text(label_clock_minutes, m);
+    static char last_h[8] = "", last_m[8] = "";
+    bool clock_text_changed = false;
+    if (label_clock_hours && strcmp(h, last_h) != 0) {
+        lv_label_set_text(label_clock_hours, h); snprintf(last_h, sizeof(last_h), "%s", h); clock_text_changed = true;
+    }
+    if (label_clock_minutes && strcmp(m, last_m) != 0) {
+        lv_label_set_text(label_clock_minutes, m); snprintf(last_m, sizeof(last_m), "%s", m); clock_text_changed = true;
+    }
+    if (clock_text_changed) clock_outline_refresh(false);     // rebuild the digit outline for the new time
 
     int r_timer = get_reboot_timer();
     if (r_timer >= 0) {

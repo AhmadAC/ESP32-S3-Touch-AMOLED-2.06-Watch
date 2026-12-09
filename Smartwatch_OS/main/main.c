@@ -17,6 +17,7 @@
 #include "display_mem.h"
 #include "verbose_log.h"
 #include "phone_link.h"
+#include "display_brightness.h"
 
 static const char *TAG = "SmartwatchOS";
 
@@ -75,7 +76,8 @@ void app_main(void) {
         } else {
             ESP_LOGW(TAG, "LVGL lock timeout: draw buffer not replaced");
         }
-        bsp_display_backlight_on();
+        brightness_init();
+        brightness_backlight_on();   // backlight on + the brightness saved from the phone app
     }
 
     // 5. Build Graphic UI (1000ms timeout prevents hard FreeRTOS mutex crashes on boot)

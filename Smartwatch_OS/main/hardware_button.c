@@ -10,6 +10,7 @@
 #include "file_explorer.h"
 #include "wifi_app.h"
 #include "phone_link.h"
+#include "display_brightness.h"
 #include "apps_hub.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -70,10 +71,10 @@ void screen_set_on(bool on) {
         low_power_exit();
         ui_full_repaint();
         vTaskDelay(pdMS_TO_TICKS(80));
-        bsp_display_backlight_on();
+        brightness_backlight_on();
         ui_user_activity();
     } else {
-        bsp_display_backlight_off();
+        brightness_backlight_off();
     }
     ESP_LOGI(TAG, "Display %s", on ? "ON" : "OFF");
 }
