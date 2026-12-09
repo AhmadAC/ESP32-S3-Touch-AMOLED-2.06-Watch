@@ -1,0 +1,86 @@
+# New watch apps: Recorder, Robot Hand, Car, Servo
+
+Four new icons on the home screen (scroll the grid down): **Recorder**, **Hand**, **Car**, **Servo**.
+Power button / Back button closes the open app.
+
+## Recorder
+* Tap the red button to record, tap again to stop. Dual microphones (ES7210) mixed to 16 kHz 16-bit mono WAV.
+* Saved to `/sdcard/Recordings/REC_YYYYMMDD_HHMMSS.wav` (about 1.9 MB per minute: a 1 GB card holds ~8 hours).
+  Play the files in the Files app. The WAV header is refreshed every 5 s, so a power loss costs at most a few seconds.
+* Back stops and saves. Recording continues if the screen turns off. It refuses to start while music is playing.
+* Microphone gain: `REC_MIC_GAIN_DB` in `app_recorder.c` (30 dB default).
+
+## Car
+* Layout like your screenshot: FORWARD / LEFT / STOP / RIGHT / BACKWARD, a speed slider and **LIGHTS ON/OFF**.
+* `MODE: HOLD` (default): the car moves only while you hold a button. `MODE: LATCH`: FORWARD/BACKWARD keep going,
+  LEFT/RIGHT steer (tap again to centre), STOP stops.
+* The state is sent 20 times a second. The receiver sketch stops the motors if packets stop for 0.5 s.
+* The touch screen is single-touch, so in HOLD mode you cannot press FORWARD and LEFT together (use LATCH for arcs).
+* **GYRO: ON** drives the car with the watch's QMI8658 IMU. Hold the watch still for about a second (calibration);
+  the pose you hold when it ends becomes the neutral "stopped" pose. Then tilt the watch forward / back (pitch) to
+  drive forward / backward, and roll the wrist to steer. The farther you tilt, the faster (up to the SPEED slider).
+  * **ZERO** re-centres the neutral pose at any time.
+  * Tap the readout line next to SPEED to steer by **YAW** (turning the watch flat) instead of roll. Yaw is
+    gyro-integrated and drifts slowly: press ZERO to re-centre.
+  * STOP, Back, switching GYRO off, or an IMU read failure stop the car at once. The touch direction buttons are
+    ignored while GYRO is on (STOP still works and also switches GYRO off).
+  * If an axis feels backwards, set `pitch_sign=-1` / `roll_sign=-1` / `yaw_sign=-1` in `robot.cfg`.
+  * Tuning (dead zone 10 deg, full speed at 40 deg pitch / 45 deg steer) is at the top of `app_car.c`.
+
+## Robot Hand
+* 5 touch sliders (thumb..pinky, 0 = open, 100 = closed) and presets OPEN / FIST / POINT / PEACE.
+* **IMU: ON** turns on the QMI8658. Hold the watch still for about a second (gyro calibration), put your wrist in the
+  neutral pose and press **ZERO**. Tilt (roll, pitch) and turn (yaw) are then sent as wrist angles (-90..90 deg).
+  Yaw comes from the gyro only, so it drifts slowly: press ZERO to re-centre.
+* If an axis moves the wrong way, set `roll_sign=-1` / `pitch_sign=-1` / `yaw_sign=-1` in `robot.cfg`.
+
+## Servo
+* Connects by itself: the app broadcasts a DISCOVER packet and hops through Wi-Fi channels 1..13 (starting at
+  `channel=` in `robot.cfg`, default 1) until the servo receiver (`ESP32_Servotest`) answers. Header shows
+  `SEARCH CH n` then `LINKED CH n`. If the link drops for 2.5 s it searches again.
+* Horizontal slider 0..180 and five preset buttons: **0 / 45 / 90 / 135 / 180**.
+* The servo does not move until you touch the slider or a preset, so connecting never makes it jump
+  (the slider follows the angle the receiver reports until then).
+* **EDIT** opens the GPIO menu (default **GPIO 10**): **< BACK** / **NEXT >** step the pin, **DONE** sends it to the
+  servo receiver (remembered on the watch), **CANCEL** discards. Pins 19, 20 and 22-32 are skipped.
+  The receiver refuses the joystick/button pins; the watch then shows "refused" and which pin is still driven.
+* Optional `servo_mac=AA:BB:CC:DD:EE:FF` in `robot.cfg` talks to one specific receiver; leave it out to auto-discover.
+* Same ESP-NOW rules as Hand / Car: leaves your router while open, no encryption, do not open the Camera tile too.
+
+## ESP-NOW settings (optional file `/sdcard/robot.cfg`)
+```
+channel=1                    # Wi-Fi channel, 1..13. The receivers must use the same one.
+car_mac=AA:BB:CC:DD:EE:FF    # receiver MAC. Leave out = broadcast to every receiver on the channel.
+hand_mac=AA:BB:CC:DD:EE:FF
+servo_mac=AA:BB:CC:DD:EE:FF  # leave out = auto-discover (Servo app)
+speed=70                     # starting car speed 20..100
+turn_throttle=0              # % of speed kept while LEFT/RIGHT is held (0 = pivot turn)
+roll_sign=1
+pitch_sign=1
+yaw_sign=1
+```
+Without the file: channel 1, broadcast. There is no encryption or pairing, so anyone on the channel with the same
+packet format can drive the car. Use `car_mac=` / `hand_mac=` at least.
+
+Receiver sketches (Arduino ESP32) are in `robot_receivers/`. Edit the pins. Their packet structs match `robot_link.h`.
+
+## While the Hand / Car app is open
+* The watch leaves your router (ESP-NOW needs a fixed channel) and goes back automatically when you close the app.
+  Bluetooth to the phone keeps working. The phone's Wi-Fi link to the watch does not until you close the app.
+* The screen stays on, and the radio runs at full power: expect noticeably higher battery use while driving.
+* The hotspot mode must be off.
+* Do not open the Camera tile at the same time (it also uses ESP-NOW).
+
+## Also changed (affects existing features)
+* `audio_out_close()` / end of WAV playback now stop the I2S clocks (they kept toggling after playback ended: wasted battery).
+  New `audio_out_release()` frees the I2S port for the recorder.
+* The home screen grid scrolls vertically (8 icons).
+* Low-power gating also checks `apps_busy()` (recording / driving).
+
+## NOT compiled or tested on hardware: what to check first
+* **Build**: new dependency `espressif/esp_codec_dev` (the board package already uses it). If `es7210_adc.h` or an
+  `audio_codec_i2c_cfg_t` field is not found, your esp_codec_dev version differs: the ES7210 init is the only
+  version-sensitive code (`mic_open()` in `app_recorder.c`).
+* **Recorder silent / noisy**: ES7210 I2C address (`ES7210_CODEC_DEFAULT_ADDR`, 0x40 on the Waveshare board) and gain.
+* **IMU**: found at I2C 0x6B or 0x6A. Axis directions depend on how the sensor sits in the watch: flip with `*_sign`.
+* After pulling these files delete `Smartwatch_OS/sdkconfig` once so new defaults apply, then rebuild.

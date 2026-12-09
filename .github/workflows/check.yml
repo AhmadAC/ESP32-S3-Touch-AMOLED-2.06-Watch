@@ -1,0 +1,272 @@
+name: Build Smartwatch OS
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "**" ]
+  workflow_dispatch:
+
+jobs:
+  build-espidf:
+    name: Build Smartwatch OS
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: espressif/idf:release-v5.4
+
+    # Resolves Git ownership conflicts globally inside Docker container environments
+    env:
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: '*'
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      - name: Build Smartwatch OS
+        shell: bash
+        run: |
+          # Source the IDF environment variables
+          . /opt/esp/idf/export.sh
+
+          proj_dir="ESP32-S3-Touch-AMOLED-2.06/Smartwatch_OS"
+          proj_name="Smartwatch_OS"
+          LOG="$GITHUB_WORKSPACE/build.log"
+          : > "$LOG"
+
+          # Prints the first real errors from the log in one collapsed group at the
+          # END of the step, so you don't have to scroll through thousands of lines
+          # (the bare "exit code 2" message at the bottom tells you nothing).
+          fail_with_summary() {
+            echo "::group::ERROR SUMMARY - first errors found in the build log"
+            grep -n -B3 -A8 -E "FAILED:|error:|Error:|overflow|too small|fatal error|undefined reference|CMake Error|Failed to resolve|Could not find|dependency solver|ERROR:" "$LOG" | head -200 || true
+            echo "::endgroup::"
+            echo "::group::BLE diagnostics"
+            grep -E "^CONFIG_BT_(ENABLED|NIMBLE_ENABLED|NIMBLE_GAP_SERVICE)[= ]" sdkconfig 2>/dev/null || echo "(no BT options found in sdkconfig)"
+            grep -n -E "camera_ble|REQUIRES" main/CMakeLists.txt 2>/dev/null || true
+            find build -name "libbt.a" 2>/dev/null | head -1 | xargs -r nm 2>/dev/null | grep -c "ble_svc_gap_device_name_set" || true
+            echo "::endgroup::"
+            echo "::error::$1 failed - open the ERROR SUMMARY group above (full log is in the build-log artifact)"
+            exit 1
+          }
+
+          echo "=========================================="
+          echo "Compiling ESP-IDF Project: $proj_name"
+          echo "=========================================="
+
+          if [ ! -d "$proj_dir" ] || [ ! -f "$proj_dir/CMakeLists.txt" ]; then
+            echo "::error::Directory $proj_dir does not exist or is missing CMakeLists.txt!"
+            ls -la | head -50
+            exit 1
+          fi
+
+          mkdir -p build_out
+          cd "$proj_dir"
+
+          # Auto-repair spaces to equals signs in sdkconfig.defaults.
+          # Must run BEFORE set-target, because set-target is what generates sdkconfig from it.
+          if [ -f "sdkconfig.defaults" ]; then
+            echo "Auto-repairing sdkconfig.defaults format..."
+            sed -i 's/\r$//' sdkconfig.defaults
+            sed -i 's/CONFIG_\([A-Za-z0-9_]*\) \([-0-9A-Za-z_]*\)/CONFIG_\1=\2/g' sdkconfig.defaults
+          fi
+
+          # camera_ble.c uses the NimBLE GAP service (ble_svc_gap_device_name_set).
+          # If the options that build it are off, everything compiles but the final
+          # link fails with "undefined reference to ble_svc_gap_device_name_set".
+          # Later lines override earlier ones, so appending is safe even if they are
+          # already present. (Move these into sdkconfig.defaults to make it permanent.)
+          [ -f sdkconfig.defaults ] && [ -n "$(tail -c1 sdkconfig.defaults)" ] && echo >> sdkconfig.defaults
+          cat >> sdkconfig.defaults <<'EOF'
+          CONFIG_BT_ENABLED=y
+          CONFIG_BT_NIMBLE_ENABLED=y
+          CONFIG_BT_NIMBLE_GAP_SERVICE=y
+          CONFIG_LV_FONT_MONTSERRAT_20=y
+          CONFIG_LV_FONT_MONTSERRAT_32=y
+          CONFIG_PARTITION_TABLE_CUSTOM=y
+          CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+          CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+          CONFIG_PM_ENABLE=y
+          CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+          EOF
+
+          # Always regenerate sdkconfig from sdkconfig.defaults (a committed or cached sdkconfig
+          # would silently override changes made there).
+          rm -f sdkconfig sdkconfig.old
+
+          # Set target chip first to trigger Component Manager downloads.
+          # Retried because the component registry download is a common transient failure.
+          ok=0
+          for attempt in 1 2 3; do
+            echo "---- idf.py set-target esp32s3 (attempt $attempt/3) ----"
+            if idf.py set-target esp32s3 2>&1 | tee -a "$LOG"; then
+              ok=1
+              break
+            fi
+            sleep 20
+          done
+          [ "$ok" = "1" ] || fail_with_summary "idf.py set-target"
+
+          echo "workflow-version: cfg-v3 (writes options straight into sdkconfig, then reconfigures)"
+
+          # sdkconfig.defaults is only a first-pass hint: options owned by managed components
+          # (LVGL fonts) and choice symbols can be dropped on the first pass. Write the options
+          # we need straight into the generated sdkconfig (it has priority), then reconfigure.
+          force_cfg() {
+            for kv in "$@"; do
+              key="${kv%%=*}"
+              sed -i "/^\(# \)\?${key}[= ]/d" sdkconfig
+              echo "$kv" >> sdkconfig
+            done
+          }
+          apply_cfg() {
+            sed -i -E '/^CONFIG_PARTITION_TABLE_(SINGLE_APP|SINGLE_APP_LARGE|TWO_OTA|TWO_OTA_LARGE)=y/d' sdkconfig
+            sed -i -E '/^CONFIG_LV_LOG_LEVEL_(TRACE|INFO|WARN|ERROR|USER|NONE)=y/d' sdkconfig
+            force_cfg CONFIG_PARTITION_TABLE_CUSTOM=y 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"' \
+                      CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y CONFIG_LV_FONT_MONTSERRAT_20=y CONFIG_LV_FONT_MONTSERRAT_32=y \
+                      CONFIG_BT_ENABLED=y CONFIG_BT_NIMBLE_ENABLED=y CONFIG_BT_NIMBLE_GAP_SERVICE=y \
+                      CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=n CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y \
+                      CONFIG_FREERTOS_USE_TRACE_FACILITY=y \
+                      CONFIG_PM_ENABLE=y CONFIG_FREERTOS_USE_TICKLESS_IDLE=y \
+                      CONFIG_LV_USE_LOG=y CONFIG_LV_LOG_LEVEL_WARN=y CONFIG_LV_LOG_PRINTF=y \
+                      CONFIG_LV_USE_TJPGD=n "$@"
+            idf.py reconfigure 2>&1 | tee -a "$LOG" || fail_with_summary "idf.py reconfigure"
+          }
+          check_cfg() {
+            FATAL=0
+            for opt in CONFIG_PARTITION_TABLE_CUSTOM CONFIG_ESPTOOLPY_FLASHSIZE_8MB CONFIG_LV_FONT_MONTSERRAT_20 CONFIG_LV_FONT_MONTSERRAT_32; do
+              if grep -q "^$opt=y" sdkconfig; then echo "cfg ok       $opt"; else echo "cfg MISSING  $opt"; FATAL=1; fi
+            done
+            grep -E "^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME" sdkconfig || { echo "cfg MISSING  partition filename"; FATAL=1; }
+            if grep -q "^CONFIG_BT_NIMBLE_GAP_SERVICE=y" sdkconfig; then GAP_OK=1; else GAP_OK=0; fi
+            echo "cfg GAP_SERVICE ok=$GAP_OK"
+            grep -E "^(# )?CONFIG_(BT_NIMBLE_(GAP_SERVICE|ROLE_PERIPHERAL)|PARTITION_TABLE_|ESPTOOLPY_FLASHSIZE_|LV_FONT_MONTSERRAT_(20|32))" sdkconfig || true
+          }
+          dump_cfg_diag() {
+            echo "---- diagnostics ----"
+            grep -n -B2 -A8 "config BT_NIMBLE_GAP_SERVICE" /opt/esp/idf/components/bt/host/nimble/Kconfig.in 2>/dev/null | head -40 || true
+            ls -la sdkconfig sdkconfig.defaults 2>&1 || true
+          }
+
+          apply_cfg
+          check_cfg
+          if [ "$GAP_OK" = "0" ]; then
+            echo "::warning::GAP service not enabled - enabling NimBLE peripheral role and reconfiguring"
+            apply_cfg CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+            check_cfg
+            [ "$GAP_OK" = "1" ] || { echo "::warning::GAP service still disabled; link may fail on ble_svc_gap_device_name_set"; dump_cfg_diag; }
+          fi
+          if [ "$FATAL" = "1" ]; then dump_cfg_diag; echo "::error::Required sdkconfig options missing (see cfg lines above)"; exit 1; fi
+
+          # Record exactly which component versions were resolved (unpinned "*" deps
+          # can change between runs and break the build).
+          echo "::group::Resolved component versions (dependencies.lock)"
+          cat dependencies.lock 2>/dev/null | head -80 || true
+          echo "::endgroup::"
+
+          # ======================================================
+          # HOTFIX 1: Replace unsupported enums with safe equivalent values
+          # ======================================================
+          disp_port_file="managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_gl_port_disp.c"
+          disp_port_file_alt="managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c"
+          if [ -f "$disp_port_file_alt" ]; then
+            disp_port_file="$disp_port_file_alt"
+          fi
+          if [ -f "$disp_port_file" ]; then
+            echo "Applying C-level token replacement hotfix..."
+            sed -i 's/LV_COLOR_FORMAT_RGB565_SWAPPED/LV_COLOR_FORMAT_RGB565/g' "$disp_port_file"
+            sed -i 's/LV_COLOR_FORMAT_XRGB8888/LV_COLOR_FORMAT_RGB888/g' "$disp_port_file"
+          fi
+
+          # ======================================================
+          # COMPATIBILITY HOTFIX: <lvgl/lvgl.h> non-recursive redirect header
+          # (written next to the real LVGL copy that was actually downloaded)
+          # ======================================================
+          echo "Creating non-recursive compatibility redirect header..."
+          mkdir -p "apps/my_eez_ui/lvgl"
+          cat > "apps/my_eez_ui/lvgl/lvgl.h" <<'EOF'
+          #ifndef COMPAT_LVGL_REDIRECT_H
+          #define COMPAT_LVGL_REDIRECT_H
+          #include "../../../managed_components/lvgl__lvgl/lvgl.h"
+          #endif
+          EOF
+          if [ ! -f "managed_components/lvgl__lvgl/lvgl.h" ]; then
+            echo "::warning::managed_components/lvgl__lvgl/lvgl.h not found - LVGL did not download as expected"
+            ls managed_components 2>/dev/null || true
+          fi
+
+          # ======================================================
+          # HOTFIX 3: Fix EEZ Studio CMakeLists.txt dependencies
+          # ======================================================
+          eez_cmake="apps/my_eez_ui/CMakeLists.txt"
+          if [ -f "$eez_cmake" ]; then
+            echo "Patching EEZ Studio CMakeLists.txt dependencies..."
+            # Promote LVGL from Private to Public requirement
+            sed -i 's/PRIV_REQUIRES/REQUIRES/g' "$eez_cmake"
+            # Strip out the unused and broken brookesia requirement
+            sed -i 's/espressif__esp-brookesia//g' "$eez_cmake"
+            # EEZ Studio regenerates this file with the short name "lvgl", but the
+            # managed component is registered as "lvgl__lvgl".
+            sed -i 's/\bREQUIRES[[:space:]]\+lvgl[[:space:]]*$/REQUIRES lvgl__lvgl/' "$eez_cmake"
+          fi
+
+          # Compile the project
+          echo "---- idf.py build ----"
+          if ! idf.py build 2>&1 | tee -a "$LOG"; then
+            fail_with_summary "idf.py build"
+          fi
+
+          # Navigate back to repository root
+          cd "$GITHUB_WORKSPACE"
+
+          # Copy the required binaries directly to build_out/ (no subfolders)
+          cp "$proj_dir/build/bootloader/bootloader.bin" "build_out/" 2>/dev/null || true
+
+          # Copy partition table as both partition-table.bin and partitions.bin for tool compatibility
+          cp "$proj_dir/build/partition_table/partition-table.bin" "build_out/partition-table.bin" 2>/dev/null || true
+          cp "$proj_dir/build/partition_table/partition-table.bin" "build_out/partitions.bin" 2>/dev/null || true
+
+          # Find and copy only the main app binary in the root of the build folder
+          find "$proj_dir/build" -maxdepth 1 -name "*.bin" -exec cp {} "build_out/" \;
+
+          # Generate a Web Flasher Manifest for 1-click installation via Adafruit WebSerial ESPTool
+          echo "Generating Web Flasher manifest.json..."
+          cat > build_out/manifest.json <<'EOF'
+          {
+            "name": "Smartwatch OS",
+            "version": "1.0.0",
+            "builds": [
+              {
+                "chipFamily": "ESP32-S3",
+                "parts": [
+                  { "path": "bootloader.bin", "offset": 0 },
+                  { "path": "partitions.bin", "offset": 32768 },
+                  { "path": "Smartwatch_OS.bin", "offset": 65536 }
+                ]
+              }
+            ]
+          }
+          EOF
+
+          echo "Build output:"
+          ls -la build_out
+
+      - name: Upload build log and resolved dependency versions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            ESP32-S3-Touch-AMOLED-2.06/Smartwatch_OS/dependencies.lock
+          if-no-files-found: ignore
+
+      - name: Upload ESP-IDF Compiled Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartwatch-os-binaries
+          path: build_out/
+          if-no-files-found: error

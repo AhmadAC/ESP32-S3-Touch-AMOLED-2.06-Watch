@@ -1,0 +1,166 @@
+// File: Smartwatch_OS/main/robot_link.c
+#include "robot_link.h"
+#include "wifi_app.h"
+#include "sd_card.h"
+#include "esp_now.h"
+#include "esp_wifi.h"
+#include "esp_log.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *TAG = "ROBOT_LINK";
+
+static robot_cfg_t s_cfg;
+static bool s_open = false;
+static volatile bool s_tx_ok = false;
+static uint8_t s_peer[6];
+static uint8_t s_default_peer[6];
+static volatile robot_link_rx_cb_t s_rx_cb = NULL;
+
+static void cfg_defaults(robot_cfg_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->channel = 1;
+    memset(c->car_mac, 0xFF, 6);
+    memset(c->hand_mac, 0xFF, 6);
+    memset(c->servo_mac, 0xFF, 6);
+    c->speed = 70;
+    c->turn_throttle = 0;
+    c->roll_sign = c->pitch_sign = c->yaw_sign = 1;
+}
+
+static bool parse_mac(const char *s, uint8_t out[6]) {
+    unsigned v[6];
+    if (sscanf(s, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
+    for (int i = 0; i < 6; i++) out[i] = (uint8_t)v[i];
+    return true;
+}
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static void cfg_load(robot_cfg_t *c) {
+    cfg_defaults(c);
+    if (!sd_card_mount()) { ESP_LOGW(TAG, "no SD card: using default settings"); return; }
+    FILE *f = fopen(SD_MOUNT_POINT "/robot.cfg", "r");
+    if (!f) { ESP_LOGI(TAG, "no /sdcard/robot.cfg: broadcast on channel %d", c->channel); return; }
+    char line[96];
+    while (fgets(line, sizeof(line), f)) {
+        char *hash = strchr(line, '#'); if (hash) *hash = 0;
+        char *eq = strchr(line, '='); if (!eq) continue;
+        *eq = 0;
+        char *k = line, *v = eq + 1;
+        while (*k == ' ' || *k == '\t') k++;
+        for (char *p = k + strlen(k); p > k && (p[-1] == ' ' || p[-1] == '\t'); ) *--p = 0;
+        while (*v == ' ' || *v == '\t') v++;
+        for (char *p = v + strlen(v); p > v && (p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\r' || p[-1] == '\n'); ) *--p = 0;
+        if (!strcmp(k, "channel")) c->channel = (uint8_t)clampi(atoi(v), 1, 13);
+        else if (!strcmp(k, "car_mac")) parse_mac(v, c->car_mac);
+        else if (!strcmp(k, "hand_mac")) parse_mac(v, c->hand_mac);
+        else if (!strcmp(k, "servo_mac")) parse_mac(v, c->servo_mac);
+        else if (!strcmp(k, "speed")) c->speed = (uint8_t)clampi(atoi(v), 20, 100);
+        else if (!strcmp(k, "turn_throttle")) c->turn_throttle = (uint8_t)clampi(atoi(v), 0, 100);
+        else if (!strcmp(k, "roll_sign")) c->roll_sign = atoi(v) < 0 ? -1 : 1;
+        else if (!strcmp(k, "pitch_sign")) c->pitch_sign = atoi(v) < 0 ? -1 : 1;
+        else if (!strcmp(k, "yaw_sign")) c->yaw_sign = atoi(v) < 0 ? -1 : 1;
+    }
+    fclose(f);
+    ESP_LOGI(TAG, "robot.cfg: channel %d, speed %d", c->channel, c->speed);
+}
+
+const robot_cfg_t *robot_cfg(void) { return &s_cfg; }
+bool robot_link_is_open(void) { return s_open; }
+bool robot_link_tx_ok(void) { return s_tx_ok; }
+
+static void rx_wrapper(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+    robot_link_rx_cb_t cb = s_rx_cb;
+    if (cb && info && info->src_addr && data) cb(info->src_addr, data, len);
+}
+
+void robot_link_set_rx_cb(robot_link_rx_cb_t cb) { s_rx_cb = cb; }
+
+uint8_t robot_link_channel(void) {
+    uint8_t pri = 0; wifi_second_chan_t sec;
+    if (esp_wifi_get_channel(&pri, &sec) != ESP_OK) return 0;
+    return pri;
+}
+
+esp_err_t robot_link_set_channel(uint8_t channel) {
+    if (!s_open) return ESP_ERR_INVALID_STATE;
+    if (channel < 1 || channel > 13) return ESP_ERR_INVALID_ARG;
+    return esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+}
+
+esp_err_t robot_link_set_peer(const uint8_t mac[6]) {
+    if (!s_open) return ESP_ERR_INVALID_STATE;
+    if (!mac) mac = s_default_peer;
+    if (memcmp(mac, s_peer, 6) == 0) return ESP_OK;
+    esp_now_peer_info_t pi = {0};
+    memcpy(pi.peer_addr, mac, 6);
+    pi.channel = 0;                 // 0 = whatever channel the radio is on now
+    pi.ifidx = WIFI_IF_STA;
+    pi.encrypt = false;
+    esp_err_t e = esp_now_add_peer(&pi);
+    if (e != ESP_OK && e != ESP_ERR_ESPNOW_EXIST) return e;
+    esp_now_del_peer(s_peer);
+    memcpy(s_peer, mac, 6);
+    return ESP_OK;
+}
+
+esp_err_t robot_link_open(robot_kind_t kind) {
+    if (s_open) return ESP_OK;
+    cfg_load(&s_cfg);
+
+    if (wifi_app_link_state() == WIFI_LINK_AP) {
+        ESP_LOGW(TAG, "hotspot is on: ESP-NOW needs the normal Wi-Fi mode");
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t e = wifi_app_radio_acquire(s_cfg.channel);
+    if (e != ESP_OK) return e;
+
+    e = esp_now_init();
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "esp_now_init: %s", esp_err_to_name(e));
+        wifi_app_radio_release();
+        return e;
+    }
+    const uint8_t *want = kind == ROBOT_CAR ? s_cfg.car_mac : (kind == ROBOT_SERVO ? s_cfg.servo_mac : s_cfg.hand_mac);
+    memcpy(s_peer, want, 6);
+    memcpy(s_default_peer, want, 6);
+    esp_now_register_recv_cb(rx_wrapper);
+    esp_now_peer_info_t pi = {0};
+    memcpy(pi.peer_addr, s_peer, 6);
+    pi.channel = 0;                 // 0 = whatever channel the radio is on (set by radio_acquire)
+    pi.ifidx = WIFI_IF_STA;
+    pi.encrypt = false;
+    e = esp_now_add_peer(&pi);
+    if (e != ESP_OK && e != ESP_ERR_ESPNOW_EXIST) {
+        ESP_LOGE(TAG, "esp_now_add_peer: %s", esp_err_to_name(e));
+        esp_now_deinit();
+        wifi_app_radio_release();
+        return e;
+    }
+    s_open = true;
+    s_tx_ok = true;
+    ESP_LOGI(TAG, "open: %s -> %02x:%02x:%02x:%02x:%02x:%02x on channel %d",
+             kind == ROBOT_CAR ? "car" : (kind == ROBOT_SERVO ? "servo" : "hand"), s_peer[0], s_peer[1], s_peer[2], s_peer[3], s_peer[4], s_peer[5],
+             s_cfg.channel);
+    return ESP_OK;
+}
+
+void robot_link_close(void) {
+    if (!s_open) return;
+    s_open = false;
+    s_rx_cb = NULL;
+    esp_now_unregister_recv_cb();
+    esp_now_del_peer(s_peer);
+    esp_now_deinit();
+    wifi_app_radio_release();
+    ESP_LOGI(TAG, "closed");
+}
+
+esp_err_t robot_link_send(const void *pkt, size_t len) {
+    if (!s_open) return ESP_ERR_INVALID_STATE;
+    esp_err_t e = esp_now_send(s_peer, (const uint8_t *)pkt, len);
+    s_tx_ok = (e == ESP_OK);
+    return e;
+}

@@ -1,0 +1,90 @@
+// File: Smartwatch_OS/main/robot_link.h
+//
+// ESP-NOW link to a robot hand / RC car, shared by the Hand and Car apps.
+// Packets are tiny packed structs (see the receiver sketches in robot_receivers/).
+// Settings live in an optional text file on the TF card: /sdcard/robot.cfg
+//
+//     channel=1                    # Wi-Fi channel both ends use (1..13)
+//     car_mac=AA:BB:CC:DD:EE:FF    # receiver MAC; leave out = broadcast to every receiver on the channel
+//     hand_mac=AA:BB:CC:DD:EE:FF
+//     servo_mac=AA:BB:CC:DD:EE:FF  # servo receiver; leave out = auto-discover on the air (Servo app)
+//     speed=70                     # starting speed of the car (20..100)
+//     turn_throttle=0              # % of speed kept while LEFT/RIGHT is held (0 = pivot turn)
+//     roll_sign=1  pitch_sign=1  yaw_sign=1     # set to -1 to flip an IMU axis
+#ifndef ROBOT_LINK_H
+#define ROBOT_LINK_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','C'
+    uint8_t seq;
+    int8_t  throttle;   // -100 (back) .. +100 (forward), already scaled by speed
+    int8_t  steer;      // -100 (left) .. +100 (right)
+    uint8_t lights;     // 0 = off, 1 = on
+    uint8_t cmd;        // 0 stop, 1 forward, 2 back, 3 left, 4 right (for simple on/off cars)
+    uint8_t speed;      // 0..100
+} car_packet_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','H'
+    uint8_t seq;
+    uint8_t flags;      // bit0: IMU control active (roll/pitch/yaw valid)
+    uint8_t finger[5];  // 0 = open .. 100 = closed: thumb, index, middle, ring, pinky
+    int8_t  roll;       // degrees, -90..90, relative to the "ZERO" pose
+    int8_t  pitch;
+    int8_t  yaw;        // gyro-integrated, drifts slowly: press ZERO to re-centre
+} hand_packet_t;
+
+// Servo app. One 8-byte packet type for everything:
+//   DISCOVER  watch -> broadcast   "is a servo receiver out there?"
+//   CMD       watch -> servo       angle (if SERVO_CMD_ANGLE_VALID) + the GPIO the servo should drive
+//   STATUS    servo -> watch       answer to DISCOVER, heartbeat and reply to CMD
+#define SERVO_PKT_DISCOVER        1
+#define SERVO_PKT_CMD             2
+#define SERVO_PKT_STATUS          3
+#define SERVO_CMD_ANGLE_VALID     0x01   // CMD flags: the angle field is a real target (user touched the UI)
+#define SERVO_STATUS_GPIO_REJECTED 0x01  // STATUS flags: the requested GPIO was refused (invalid / in use)
+
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','S'
+    uint8_t type;       // SERVO_PKT_*
+    uint8_t seq;
+    uint8_t angle;      // 0..180 (CMD: target, STATUS: current)
+    uint8_t gpio;       // 0..48  (CMD: pin the watch wants, STATUS: pin the servo is driving)
+    uint8_t flags;
+    uint8_t channel;    // STATUS: Wi-Fi channel the servo receiver is on
+} servo_packet_t;
+
+typedef struct {
+    uint8_t channel;
+    uint8_t car_mac[6];
+    uint8_t hand_mac[6];
+    uint8_t servo_mac[6];
+    uint8_t speed;
+    uint8_t turn_throttle;
+    int8_t  roll_sign, pitch_sign, yaw_sign;
+} robot_cfg_t;
+
+typedef enum { ROBOT_CAR = 0, ROBOT_HAND = 1, ROBOT_SERVO = 2 } robot_kind_t;
+
+// Called from the Wi-Fi task for every received ESP-NOW frame: copy the data and return quickly.
+typedef void (*robot_link_rx_cb_t)(const uint8_t *src_mac, const uint8_t *data, int len);
+
+const robot_cfg_t *robot_cfg(void);                 // valid after robot_link_open()
+esp_err_t robot_link_open(robot_kind_t kind);       // loads robot.cfg, claims the radio, starts ESP-NOW
+void      robot_link_close(void);                   // stops ESP-NOW, gives the radio back to normal Wi-Fi
+bool      robot_link_is_open(void);
+esp_err_t robot_link_send(const void *pkt, size_t len);
+bool      robot_link_tx_ok(void);                   // last esp_now_send() was accepted by the radio
+
+// Discovery helpers (Servo app)
+void      robot_link_set_rx_cb(robot_link_rx_cb_t cb);
+esp_err_t robot_link_set_peer(const uint8_t mac[6]);   // send to this MAC from now on; NULL = back to the configured / broadcast peer
+esp_err_t robot_link_set_channel(uint8_t channel);     // hop the radio to another Wi-Fi channel (1..13)
+uint8_t   robot_link_channel(void);                    // channel the radio is on now
+
+#endif // ROBOT_LINK_H

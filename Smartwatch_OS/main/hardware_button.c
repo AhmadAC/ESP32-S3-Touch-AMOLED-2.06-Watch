@@ -1,0 +1,263 @@
+// File: Smartwatch_OS/main/hardware_button.c
+#include "hardware_button.h"
+#include "battery.h"
+#include "volume.h"
+#include "ui_app.h"
+#include "camera_recv.h"
+#include "image_viewer.h"
+#include "mp3_player.h"
+#include "low_power.h"
+#include "file_explorer.h"
+#include "wifi_app.h"
+#include "phone_link.h"
+#include "apps_hub.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
+#include "bsp/esp-bsp.h"
+#include "esp_log.h"
+
+#define BOOT_BUTTON_PIN  GPIO_NUM_0
+static const char *TAG = "HW_BUTTON";
+
+#define POLL_PERIOD_MS    10
+#define PWR_POLL_DIV      2
+#define DOUBLE_GAP_MS     350
+#define LONG_PRESS_MS     800
+#define PWR_HOLD_MS       500
+#define PWR_SWALLOW_MS    600
+#define LOW_POWER_POLL_MS 40
+#define MIN_PRESS_MS      25
+
+volatile bool is_screen_on = true;
+
+// True when nothing needs the CPU at full speed. NOTE: this used to be mp3_player_playlist_done(), which is
+// false when no music was ever played, so a plain screen timeout never reached low-power mode.
+static bool deep_idle_ok(void) {
+    return !mp3_player_is_playing() && !file_explorer_media_active() &&
+           !is_camera_connected() && !camera_is_recording() &&
+           get_reboot_timer() < 0 && wifi_app_link_state() != WIFI_LINK_AP &&
+           !apps_busy();
+}
+
+typedef enum { GEST_NONE = 0, GEST_CLICK, GEST_DOUBLE } gesture_t;
+
+typedef struct {
+    uint8_t  clicks;
+    uint32_t last_ms;
+} click_acc_t;
+
+static void acc_add(click_acc_t *a, uint32_t now) {
+    if (a->clicks < 255) a->clicks++;
+    a->last_ms = now;
+}
+
+static gesture_t acc_poll(click_acc_t *a, uint32_t now) {
+    if (a->clicks == 0 || (uint32_t)(now - a->last_ms) < DOUBLE_GAP_MS) return GEST_NONE;
+    uint8_t c = a->clicks;
+    a->clicks = 0;
+    return (c >= 2) ? GEST_DOUBLE : GEST_CLICK;
+}
+
+static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+void screen_set_on(bool on) {
+    if (on == is_screen_on) return;
+    is_screen_on = on;
+    ui_set_input_enabled(on);
+    if (on) {
+        low_power_exit();
+        ui_full_repaint();
+        vTaskDelay(pdMS_TO_TICKS(80));
+        bsp_display_backlight_on();
+        ui_user_activity();
+    } else {
+        bsp_display_backlight_off();
+    }
+    ESP_LOGI(TAG, "Display %s", on ? "ON" : "OFF");
+}
+
+static void button_task(void *pvParameters) {
+    (void)pvParameters;
+    bool     boot_raw_last = true;
+    bool     boot_up       = true;
+    uint32_t boot_down_ms  = 0;
+    uint32_t boot_click_ms = 0;
+    uint8_t  boot_clicks   = 0;
+    bool     boot_long_done = false;
+    bool     boot_swallow  = false;
+    int      vol_before    = 0;
+    click_acc_t boot_pic_acc = {0};
+    click_acc_t boot_cam_acc = {0};
+
+    click_acc_t pwr_acc = {0};
+    uint32_t pwr_ignore_until = 0;
+    uint8_t  pwr_div = 0;
+    bool     pwr_down = false;
+    uint32_t pwr_down_ms = 0;
+    bool     pwr_hold_checked = false;
+    bool     pwr_hold_done = false;
+    uint32_t pwr_swallow_until = 0;
+    bool     pwr_swallow_armed = false;
+
+    while (1) {
+        uint32_t now = now_ms();
+
+        bool raw = gpio_get_level(BOOT_BUTTON_PIN);
+        if (raw == boot_raw_last && raw != boot_up) {
+            boot_up = raw;
+            if (!boot_up) {
+                boot_down_ms = now;
+                boot_long_done = false;
+                if (!is_screen_on) {
+                    screen_set_on(true);
+                    boot_swallow = true;
+                } else {
+                    boot_swallow = false;
+                    ui_user_activity();
+                }
+            } else {
+                if (!boot_swallow && !boot_long_done && (now - boot_down_ms) >= MIN_PRESS_MS) {
+                    if (image_viewer_is_open()) {
+                        acc_add(&boot_pic_acc, now);
+                    } else if (ui_is_camera_active()) {
+                        acc_add(&boot_cam_acc, now);
+                    } else if (boot_clicks == 0) {
+                        vol_before = volume_get();
+                        if (volume_is_muted()) volume_set(vol_before);
+                        else                   volume_step(VOLUME_STEP_PCT);
+                        boot_clicks = 1;
+                        boot_click_ms = now;
+                        ui_notify_volume_changed();
+                    } else if (boot_clicks == 1) {
+                        volume_set(vol_before - VOLUME_STEP_PCT);
+                        boot_clicks = 2;
+                        boot_click_ms = now;
+                        ui_notify_volume_changed();
+                    }
+                }
+                boot_swallow = false;
+            }
+        }
+        boot_raw_last = raw;
+
+        if (boot_clicks && (uint32_t)(now - boot_click_ms) >= DOUBLE_GAP_MS) boot_clicks = 0;
+
+        if (!boot_up && !boot_swallow && !boot_long_done && (now - boot_down_ms) >= LONG_PRESS_MS) {
+            boot_long_done = true;
+            boot_clicks = 0;
+            volume_toggle_mute();
+            ui_notify_volume_changed();
+        }
+
+        switch (acc_poll(&boot_pic_acc, now)) {
+            case GEST_CLICK:
+                ESP_LOGI(TAG, "BOOT: single click -> previous picture");
+                image_viewer_navigate(-1);
+                break;
+            case GEST_DOUBLE:
+                ESP_LOGI(TAG, "BOOT: double click -> next picture");
+                image_viewer_navigate(+1);
+                break;
+            default:
+                break;
+        }
+
+        switch (acc_poll(&boot_cam_acc, now)) {
+            case GEST_DOUBLE:
+                ESP_LOGI(TAG, "BOOT: double click -> toggle MJPEG recording");
+                camera_toggle_recording();
+                break;
+            case GEST_CLICK:
+            default:
+                break;
+        }
+
+        bool pwr_short = false, pwr_long = false;
+        if (++pwr_div >= PWR_POLL_DIV) {
+            pwr_div = 0;
+            int ev = axp2101_poll_power_key_events();
+            pwr_short = (ev & PWR_KEY_EV_SHORT) != 0;
+            pwr_long  = (ev & PWR_KEY_EV_LONG)  != 0;
+
+            bool swallow = pwr_hold_done || (pwr_swallow_armed && (int32_t)(now - pwr_swallow_until) < 0);
+
+            if (ev & PWR_KEY_EV_DOWN) {
+                pwr_down = true;
+                pwr_down_ms = now;
+                pwr_hold_checked = false;
+                pwr_hold_done = false;
+                if (is_screen_on) ui_user_activity();
+            }
+            if (ev & PWR_KEY_EV_UP) {
+                if (pwr_hold_done) { pwr_swallow_until = now + PWR_SWALLOW_MS; pwr_swallow_armed = true; }
+                pwr_down = false;
+                pwr_hold_done = false;
+            }
+
+            if (pwr_short && !swallow) {
+                if (!is_screen_on) {
+                    screen_set_on(true);
+                    pwr_acc.clicks = 0;
+                    pwr_ignore_until = now + DOUBLE_GAP_MS;
+                } else if ((int32_t)(now - pwr_ignore_until) >= 0) {
+                    acc_add(&pwr_acc, now);
+                    ui_user_activity();
+                }
+            }
+        }
+
+        if (pwr_down && (uint32_t)(now - pwr_down_ms) > 15000) { pwr_down = false; pwr_hold_done = false; }
+        bool hold_now = pwr_down && !pwr_hold_checked && (uint32_t)(now - pwr_down_ms) >= PWR_HOLD_MS;
+        bool hold_fallback = pwr_long && !pwr_hold_done;
+        if (hold_now || hold_fallback) {
+            pwr_hold_checked = true;
+            if (is_screen_on && mp3_player_is_playing()) {
+                ESP_LOGI(TAG, "Power: hold -> display off, music keeps playing");
+                if (hold_now) {
+                    pwr_hold_done = true;
+                } else {
+                    pwr_swallow_until = now + PWR_SWALLOW_MS;
+                    pwr_swallow_armed = true;
+                }
+                pwr_acc.clicks = 0;
+                screen_set_on(false);
+            }
+        }
+
+        switch (acc_poll(&pwr_acc, now)) {
+            case GEST_CLICK:
+                ESP_LOGI(TAG, "Power: single click -> back");
+                ui_navigate_back();
+                break;
+            case GEST_DOUBLE:
+                ESP_LOGI(TAG, "Power: double click -> display off");
+                screen_set_on(false);
+                break;
+            default:
+                break;
+        }
+
+        if (!is_screen_on && !low_power_active() && power_saving_enabled() && deep_idle_ok() && !phone_link_busy()) {
+            ESP_LOGI(TAG, "Display off and idle -> low-power mode");
+            low_power_enter();
+        }
+        if (low_power_active()) low_power_boost(phone_link_busy() || !deep_idle_ok());
+
+        volume_tick(now);
+        vTaskDelay(pdMS_TO_TICKS(low_power_active() ? LOW_POWER_POLL_MS : POLL_PERIOD_MS));
+    }
+}
+
+void init_hardware_button(void) {
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << BOOT_BUTTON_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+    xTaskCreate(button_task, "button_task", 4608, NULL, 5, NULL);
+}
