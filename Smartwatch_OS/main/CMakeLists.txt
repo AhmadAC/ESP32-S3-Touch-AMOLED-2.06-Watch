@@ -31,4 +31,4 @@ idf_component_register(SRCS "main.c"
                             "qmi8658.c"
                             "../fonts/arial_160.c"
                     INCLUDE_DIRS "."
-                    REQUIRES esp_wifi esp_netif esp_event nvs_flash esp_lvgl_port esp_timer esp_http_server esp_pm wpa_supplicant my_eez_ui fatfs driver bt json)
+                    REQUIRES esp_wifi esp_netif esp_event nvs_flash esp_lvgl_port esp_timer esp_http_server esp_pm wpa_supplicant fatfs driver bt json)

@@ -32,7 +32,7 @@ jobs:
           # Source the IDF environment variables
           . /opt/esp/idf/export.sh
 
-          proj_dir="ESP32-S3-Touch-AMOLED-2.06/Smartwatch_OS"
+          proj_dir="Smartwatch_OS"
           proj_name="Smartwatch_OS"
           LOG="$GITHUB_WORKSPACE/build.log"
           : > "$LOG"
@@ -181,36 +181,9 @@ jobs:
             sed -i 's/LV_COLOR_FORMAT_XRGB8888/LV_COLOR_FORMAT_RGB888/g' "$disp_port_file"
           fi
 
-          # ======================================================
-          # COMPATIBILITY HOTFIX: <lvgl/lvgl.h> non-recursive redirect header
-          # (written next to the real LVGL copy that was actually downloaded)
-          # ======================================================
-          echo "Creating non-recursive compatibility redirect header..."
-          mkdir -p "apps/my_eez_ui/lvgl"
-          cat > "apps/my_eez_ui/lvgl/lvgl.h" <<'EOF'
-          #ifndef COMPAT_LVGL_REDIRECT_H
-          #define COMPAT_LVGL_REDIRECT_H
-          #include "../../../managed_components/lvgl__lvgl/lvgl.h"
-          #endif
-          EOF
           if [ ! -f "managed_components/lvgl__lvgl/lvgl.h" ]; then
             echo "::warning::managed_components/lvgl__lvgl/lvgl.h not found - LVGL did not download as expected"
             ls managed_components 2>/dev/null || true
-          fi
-
-          # ======================================================
-          # HOTFIX 3: Fix EEZ Studio CMakeLists.txt dependencies
-          # ======================================================
-          eez_cmake="apps/my_eez_ui/CMakeLists.txt"
-          if [ -f "$eez_cmake" ]; then
-            echo "Patching EEZ Studio CMakeLists.txt dependencies..."
-            # Promote LVGL from Private to Public requirement
-            sed -i 's/PRIV_REQUIRES/REQUIRES/g' "$eez_cmake"
-            # Strip out the unused and broken brookesia requirement
-            sed -i 's/espressif__esp-brookesia//g' "$eez_cmake"
-            # EEZ Studio regenerates this file with the short name "lvgl", but the
-            # managed component is registered as "lvgl__lvgl".
-            sed -i 's/\bREQUIRES[[:space:]]\+lvgl[[:space:]]*$/REQUIRES lvgl__lvgl/' "$eez_cmake"
           fi
 
           # Compile the project
@@ -261,7 +234,7 @@ jobs:
           name: build-log
           path: |
             build.log
-            ESP32-S3-Touch-AMOLED-2.06/Smartwatch_OS/dependencies.lock
+            Smartwatch_OS/dependencies.lock
           if-no-files-found: ignore
 
       - name: Upload ESP-IDF Compiled Binaries

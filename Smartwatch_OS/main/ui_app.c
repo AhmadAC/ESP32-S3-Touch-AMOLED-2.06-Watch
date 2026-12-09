@@ -32,9 +32,6 @@
 #include <time.h>
 #include <sys/time.h>
 
-// Include the EEZ UI header from the my_eez_ui component
-#include "../apps/my_eez_ui/ui.h"
-
 #define LCD_H_RES 410
 #define LCD_V_RES 502
 #define WATCHFACE_JPG_PATH SD_MOUNT_POINT "/WFACE.JPG"
@@ -846,7 +843,6 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
         }
     }
 
-    ui_tick();
 }
 
 void build_ui(void) {
