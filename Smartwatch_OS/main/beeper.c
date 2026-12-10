@@ -3,6 +3,7 @@
 #include "file_explorer.h"
 #include "mp3_player.h"
 #include "hardware_button.h"
+#include "phone_link.h"
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
 #include "esp_log.h"
@@ -81,6 +82,7 @@ static void beep_task(void *arg) {
     if (!is_screen_on) screen_set_on(true);         // also leaves low-power mode
     overlay_show();
     ESP_LOGI(TAG, "beeping");
+    phone_link_status_changed();                    // phone: "beep": true
 
     static int16_t buf[CHUNK];
     uint32_t n = 0;
@@ -107,6 +109,7 @@ static void beep_task(void *arg) {
     overlay_hide();
     s_stop = true;
     s_task = NULL;
+    phone_link_status_changed();                    // phone: "beep": false (time-out, tap or button)
     vTaskDelete(NULL);
 }
 

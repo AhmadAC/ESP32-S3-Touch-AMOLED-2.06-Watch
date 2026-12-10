@@ -1,10 +1,12 @@
 // File: Smartwatch_OS/main/app_notify.c
 //
-// Notification banner + "Notify" launcher app. See app_notify.h. Uses only Montserrat 14 / 20 (ASCII text:
-// ancs_proto_sanitize() has already replaced characters the font cannot draw).
+// Notification banner + "Notify" launcher app. See app_notify.h. Text is drawn with cjk_font_14 / cjk_font_20
+// (Chinese + Latin, falls back to Montserrat for the LV_SYMBOL_* icons); ancs_proto_sanitize() already removed the
+// characters those fonts cannot draw.
 #include "app_notify.h"
 #include "apps_hub.h"
 #include "ancs_client.h"
+#include "cjk_font.h"
 #include "esp_log.h"
 #include <stdio.h>
 #include <string.h>
@@ -49,7 +51,7 @@ static lv_obj_t *mkbtn(lv_obj_t *parent, int w, int h, lv_color_t col, const cha
     lv_obj_set_style_border_width(b, 0, 0);
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, text);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(l, &cjk_font_20, 0);
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
     lv_obj_center(l);
     if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user);
@@ -73,11 +75,11 @@ static void head_row(lv_obj_t *parent, const ancs_notif_t *n, int w) {
     lv_obj_remove_style_all(row);
     lv_obj_set_size(row, w, 20);
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *a = mklabel(row, n->app, &lv_font_montserrat_14, accent_for(n->appid), w - 90, 18);
+    lv_obj_t *a = mklabel(row, n->app, &cjk_font_14, accent_for(n->appid), w - 90, 18);
     lv_obj_align(a, LV_ALIGN_LEFT_MID, 0, 0);
     char t[24];
     time_text(&n->date, t, sizeof(t));
-    lv_obj_t *tl = mklabel(row, t, &lv_font_montserrat_14, COL_GREY, 86, 18);
+    lv_obj_t *tl = mklabel(row, t, &cjk_font_14, COL_GREY, 86, 18);
     lv_obj_set_style_text_align(tl, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(tl, LV_ALIGN_RIGHT_MID, 0, 0);
 }
@@ -148,8 +150,8 @@ void notify_ui_banner(const ancs_notif_t *n) {
 
     head_row(s_banner, n, inner);
     const char *title = n->title[0] ? n->title : (n->body[0] ? "" : "(no text)");
-    if (title[0]) mklabel(s_banner, title, &lv_font_montserrat_20, lv_color_white(), inner, lv_font_get_line_height(&lv_font_montserrat_20) + 2);
-    if (n->body[0]) mklabel(s_banner, n->body, &lv_font_montserrat_14, COL_BODY, inner, 3 * lv_font_get_line_height(&lv_font_montserrat_14));
+    if (title[0]) mklabel(s_banner, title, &cjk_font_20, lv_color_white(), inner, lv_font_get_line_height(&cjk_font_20) + 2);
+    if (n->body[0]) mklabel(s_banner, n->body, &cjk_font_14, COL_BODY, inner, 3 * lv_font_get_line_height(&cjk_font_14));
 
     lv_obj_t *row = lv_obj_create(s_banner);
     lv_obj_remove_style_all(row);
@@ -218,7 +220,7 @@ static void view_list(void) {
         mklabel(s_body,
                 "No notifications yet.\n\nTurn Bluetooth on in Settings, pair \"EspWatch\" in iPhone Settings > Bluetooth and switch on "
                 "\"Show Notifications\" for it.",
-                &lv_font_montserrat_14, COL_GREY, CARD_W, 0);
+                &cjk_font_14, COL_GREY, CARD_W, 0);
         return;
     }
     const int inner = CARD_W - 24 - 4;
@@ -228,19 +230,19 @@ static void view_list(void) {
         lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(c, card_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)s_tmp.uid);
         head_row(c, &s_tmp, inner);
-        if (s_tmp.title[0]) mklabel(c, s_tmp.title, &lv_font_montserrat_20, lv_color_white(), inner, lv_font_get_line_height(&lv_font_montserrat_20) + 2);
-        if (s_tmp.body[0]) mklabel(c, s_tmp.body, &lv_font_montserrat_14, COL_BODY, inner, 2 * lv_font_get_line_height(&lv_font_montserrat_14));
+        if (s_tmp.title[0]) mklabel(c, s_tmp.title, &cjk_font_20, lv_color_white(), inner, lv_font_get_line_height(&cjk_font_20) + 2);
+        if (s_tmp.body[0]) mklabel(c, s_tmp.body, &cjk_font_14, COL_BODY, inner, 2 * lv_font_get_line_height(&cjk_font_14));
     }
 }
 
 static void view_detail(void) {
     mkbtn(s_body, 150, 44, COL_BTN, LV_SYMBOL_LEFT " List", to_list_cb, NULL);
-    if (!ancs_notif_find(s_detail_uid, &s_tmp)) { mklabel(s_body, "This notification is gone.", &lv_font_montserrat_20, COL_GREY, CARD_W, 0); return; }
+    if (!ancs_notif_find(s_detail_uid, &s_tmp)) { mklabel(s_body, "This notification is gone.", &cjk_font_20, COL_GREY, CARD_W, 0); return; }
     const int inner = CARD_W - 24 - 4;
     lv_obj_t *c = mkcard(s_body, CARD_W, accent_for(s_tmp.appid));
     head_row(c, &s_tmp, inner);
-    if (s_tmp.title[0]) mklabel(c, s_tmp.title, &lv_font_montserrat_20, lv_color_white(), inner, 0);
-    if (s_tmp.body[0]) mklabel(c, s_tmp.body, &lv_font_montserrat_20, COL_BODY, inner, 0);
+    if (s_tmp.title[0]) mklabel(c, s_tmp.title, &cjk_font_20, lv_color_white(), inner, 0);
+    if (s_tmp.body[0]) mklabel(c, s_tmp.body, &cjk_font_20, COL_BODY, inner, 0);
     char t[40];
     snprintf(t, sizeof(t), ancs_app_is_muted(s_tmp.appid) ? "Unmute %s" : "Mute %s", s_tmp.app);
     mkbtn(s_body, CARD_W, 48, COL_RED, t, mute_cb, (void *)(uintptr_t)s_tmp.uid);
@@ -249,10 +251,10 @@ static void view_detail(void) {
 
 static void view_apps(void) {
     mkbtn(s_body, 150, 44, COL_BTN, LV_SYMBOL_LEFT " List", to_list_cb, NULL);
-    mklabel(s_body, "Switch off an app to mute it.", &lv_font_montserrat_14, COL_GREY, CARD_W, 0);
+    mklabel(s_body, "Switch off an app to mute it.", &cjk_font_14, COL_GREY, CARD_W, 0);
     int n = ancs_app_count();
     if (n == 0) {
-        mklabel(s_body, "Apps appear here after their first notification.", &lv_font_montserrat_14, COL_GREY, CARD_W, 0);
+        mklabel(s_body, "Apps appear here after their first notification.", &cjk_font_14, COL_GREY, CARD_W, 0);
         return;
     }
     for (int i = 0; i < n; i++) {
@@ -262,7 +264,7 @@ static void view_apps(void) {
         lv_obj_set_height(c, 58);
         lv_obj_set_flex_flow(c, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(c, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        mklabel(c, a.name, &lv_font_montserrat_20, a.muted ? COL_GREY : lv_color_white(), 230, lv_font_get_line_height(&lv_font_montserrat_20) + 2);
+        mklabel(c, a.name, &cjk_font_20, a.muted ? COL_GREY : lv_color_white(), 230, lv_font_get_line_height(&cjk_font_20) + 2);
         lv_obj_t *sw = lv_switch_create(c);
         lv_obj_set_size(sw, 64, 32);
         if (!a.muted) lv_obj_add_state(sw, LV_STATE_CHECKED);

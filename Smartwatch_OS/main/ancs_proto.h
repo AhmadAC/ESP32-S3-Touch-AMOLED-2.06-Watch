@@ -30,13 +30,13 @@
 // Field sizes (bytes incl. terminating 0) of the sanitised strings kept on the watch.
 #define ANCS_APPID_LEN  64
 #define ANCS_APPNAME_LEN 24
-#define ANCS_TITLE_LEN  64
-#define ANCS_BODY_LEN   256
+#define ANCS_TITLE_LEN  96      // bytes: UTF-8, a Chinese character takes 3
+#define ANCS_BODY_LEN   400
 
 // Maximum bytes we ask iOS for. Keep (title + body + app id + overhead) < ANCS_DS_BUF_LEN.
-#define ANCS_REQ_TITLE_MAX 80
-#define ANCS_REQ_BODY_MAX  250
-#define ANCS_DS_BUF_LEN    640
+#define ANCS_REQ_TITLE_MAX 120
+#define ANCS_REQ_BODY_MAX  380
+#define ANCS_DS_BUF_LEN    1024
 
 typedef struct {
     uint8_t  event;       // ANCS_EVT_*
@@ -74,9 +74,15 @@ ancs_ds_result_t ancs_proto_parse_notif_attrs(const uint8_t *buf, size_t len, an
 ancs_ds_result_t ancs_proto_parse_app_attrs(const uint8_t *buf, size_t len,
                                             char *appid, size_t appid_cap, char *name, size_t name_cap);
 
-// UTF-8 -> text the built-in Montserrat fonts can draw (ASCII only): typographic quotes/dashes are mapped,
-// every other non-ASCII character (accents, CJK, emoji) becomes one '?' (emoji are dropped), control characters
-// become spaces, runs of whitespace collapse. Always 0-terminated, never writes past cap.
+// Which non-ASCII characters can the display font draw? Without a filter only ASCII is kept. ancs_client.c installs
+// cjk_font_has() (Chinese font). Characters the filter accepts stay UTF-8; the others are replaced as below.
+void ancs_proto_set_glyph_filter(bool (*has_glyph)(uint32_t codepoint));
+
+// Cleans notification text for the display. Keeps ASCII and every character the glyph filter accepts (as UTF-8);
+// typographic quotes/dashes the font lacks are mapped to ASCII, other unsupported characters become one '?'
+// (emoji and invisible characters are dropped), control characters become spaces, runs of whitespace collapse,
+// a UTF-8 sequence cut off at the end (iOS truncates by bytes) is dropped. Always 0-terminated, never writes past cap
+// and never splits a character.
 void ancs_proto_sanitize(char *dst, size_t cap, const char *src, size_t srclen);
 
 // "yyyyMMdd'T'HHmmSS" (iPhone local time) -> date.

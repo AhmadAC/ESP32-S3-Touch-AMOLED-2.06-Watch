@@ -29,7 +29,7 @@ If you paired earlier with another firmware build, "Forget This Device" on the i
 * **Notify** app (launcher, bottom row): history of the last 24, newest first -> tap for details (Mute/Unmute app,
   Delete). **Apps** lists every app seen with an on/off switch. The mute list is kept in NVS across reboots.
 * Dismissing a notification on the iPhone removes it from the watch. The backlog iOS replays on connect is ignored.
-* The watch fonts are ASCII only: accents/CJK show as `?`, emoji are dropped, curly quotes and dashes are converted.
+* Emoji are dropped. Characters the watch font lacks (e.g. traditional-only Chinese such as 張) show as `?`. See the Chinese font section below.
 
 ## Not verified
 Written without an ESP-IDF toolchain or a watch at hand. The protocol layer (`ancs_proto.c`) was unit-tested on a PC
@@ -54,3 +54,22 @@ Expect to fix small build errors. Things to watch on the first run: the serial l
   `ui_app.c`, `main/CMakeLists.txt`.
 * `WEBAPP_SNIPPET.html` is a paste-in block (brightness slider + 4 preset buttons + Beep/Stop) for your web app. Your
   HTML file was not included, so I could not edit it directly: attach it and I will merge it in.
+
+---
+
+# Chinese font, beep toggle, charging-screen switch
+
+* **Chinese notifications:** the Notify app and banner now use `cjk_font_14` / `cjk_font_20` (Noto Sans CJK SC, SIL OFL 1.1),
+  falling back to Montserrat so `LV_SYMBOL_*` icons still work. Coverage: ASCII, Latin-1, general and CJK punctuation,
+  kana, fullwidth forms and all of GB2312 (about 7,600 simplified-Chinese characters). Traditional-only characters show `?`.
+  ANCS text limits were raised (title 96 / body 400 bytes) and truncation only cuts at whole characters.
+* **Flash cost about 2 MB:** `partitions.csv` factory app grew 3M -> 5M. **You must flash the new partition table**
+  (full flash / `idf.py erase-flash flash`) and do a clean build (`idf.py fullclean build`). The generated
+  `cjk_font_*.c` files are large (about 12 MB of source) and slow the first compile.
+* Regenerate or change the character set with `python3 tools/gen_cjk_font.py` (needs Pillow, fontTools, Noto Sans CJK).
+* **Charging screen switch:** `{"cmd":"charge_screen","on":true|false}`, saved in NVS (`chg_scr`), status field `"chg_scr"`.
+  Off = the watch stays dark on the charger instead of showing the charge arc.
+* The beeper now pushes a status update when it starts and stops so the phone's switch stays in sync.
+* Changed/new: `cjk_font*.c/.h`, `ancs_proto.c/.h`, `ancs_client.c`, `app_notify.c`, `beeper.c`, `hardware_button.c/.h`,
+  `phone_link.c/.h`, `main/CMakeLists.txt`, `partitions.csv`, `tools/gen_cjk_font.py`.
+* Not compiled with ESP-IDF here (no toolchain): `hardware_button.c`, `phone_link.c` edits were only reviewed.

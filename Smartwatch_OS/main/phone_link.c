@@ -9,6 +9,7 @@
 #include "ancs_client.h"
 #include "ancs_proto.h"
 #include "beeper.h"
+#include "hardware_button.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -93,6 +94,7 @@ static int build_status(char *out, size_t max, bool with_key) {
     cJSON_AddBoolToObject(j, "sd", sd_card_is_mounted());
     cJSON_AddNumberToObject(j, "br", brightness_get());                // screen brightness, percent
     cJSON_AddBoolToObject(j, "beep", beeper_active());                 // find-my-watch alarm is sounding
+    cJSON_AddBoolToObject(j, "chg_scr", charge_screen_enabled());      // charging screen switch
     if (with_key) cJSON_AddStringToObject(j, "key", s_key);
     char *s = cJSON_PrintUnformatted(j);
     int n = s ? snprintf(out, max, "%s", s) : 0;
@@ -213,6 +215,13 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
         } else if (!strcmp(cmd, "beep_stop")) {
             beeper_stop();
             ok = true;
+        } else if (!strcmp(cmd, "charge_screen")) {
+            // {"cmd":"charge_screen","on":true|false}: show the charge arc when the screen is "off" on a charger (default on)
+            const cJSON *on = cJSON_GetObjectItem(j, "on");
+            if (cJSON_IsBool(on) || cJSON_IsNumber(on)) {
+                charge_screen_set(cJSON_IsBool(on) ? cJSON_IsTrue(on) : on->valuedouble != 0);
+                ok = true;
+            }
         } else if (!strcmp(cmd, "clock_reload")) {
             if (from_ble) {
                 ok = (xTaskCreate(clock_reload_ble_task, "pl_clock", 6144, NULL, 4, NULL) == pdPASS);
@@ -968,3 +977,4 @@ void phone_link_bt_set(bool on) {
     save_bt_pref(on);
     if (xTaskCreate(bt_worker, "bt_switch", 6144, (void *)(intptr_t)on, 4, NULL) != pdPASS) s_bt_busy = false;
 }
+void phone_link_status_changed(void) { ble_notify_status(); }

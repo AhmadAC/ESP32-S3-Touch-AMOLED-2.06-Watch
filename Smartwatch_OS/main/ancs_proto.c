@@ -106,8 +106,26 @@ ancs_ds_result_t ancs_proto_parse_app_attrs(const uint8_t *buf, size_t len,
 }
 
 // ---- text ------------------------------------------------------------------------------------
+static bool (*s_has_glyph)(uint32_t) = NULL;
+
+void ancs_proto_set_glyph_filter(bool (*has_glyph)(uint32_t cp)) { s_has_glyph = has_glyph; }
+
 static void put(char *dst, size_t cap, size_t *o, const char *s) {
-    for (; *s && *o + 1 < cap; s++) dst[(*o)++] = *s;
+    size_t l = strlen(s);
+    if (*o + l + 1 > cap) return;                           // never write half of a replacement
+    memcpy(dst + *o, s, l);
+    *o += l;
+}
+
+// Appends one code point as UTF-8 (only if it fits completely).
+static void put_cp(char *dst, size_t cap, size_t *o, uint32_t cp) {
+    char b[5];
+    int n;
+    if (cp < 0x80)        { b[0] = (char)cp; n = 1; }
+    else if (cp < 0x800)  { b[0] = (char)(0xC0 | (cp >> 6)); b[1] = (char)(0x80 | (cp & 0x3F)); n = 2; }
+    else                  { b[0] = (char)(0xE0 | (cp >> 12)); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (char)(0x80 | (cp & 0x3F)); n = 3; }
+    b[n] = 0;
+    put(dst, cap, o, b);
 }
 
 void ancs_proto_sanitize(char *dst, size_t cap, const char *src, size_t srclen) {
@@ -123,7 +141,7 @@ void ancs_proto_sanitize(char *dst, size_t cap, const char *src, size_t srclen) 
         else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
         else                       { cp = 0xFFFD; n = 1; }   // stray continuation byte
         if (n > 1) {
-            if (i + (size_t)n > srclen) { cp = 0xFFFD; n = (int)(srclen - i); }
+            if (i + (size_t)n > srclen) break;                // sequence cut off by the length limit: drop it
             else for (int k = 1; k < n; k++) {
                 uint8_t cc = (uint8_t)src[i + (size_t)k];
                 if ((cc & 0xC0) != 0x80) { cp = 0xFFFD; n = k; break; }
@@ -143,6 +161,12 @@ void ancs_proto_sanitize(char *dst, size_t cap, const char *src, size_t srclen) 
         }
         last_space = false;
         if (cp < 0x80) { dst[o++] = (char)cp; continue; }
+        if (cp <= 0xFFFF && s_has_glyph && s_has_glyph(cp)) {
+            size_t before = o;
+            put_cp(dst, cap, &o, cp);
+            if (o == before) break;                           // no room for the whole character: stop here
+            continue;
+        }
         switch (cp) {
         case 0x2018: case 0x2019: case 0x201A: case 0x2032: put(dst, cap, &o, "'"); break;
         case 0x201C: case 0x201D: case 0x201E: case 0x2033: put(dst, cap, &o, "\""); break;

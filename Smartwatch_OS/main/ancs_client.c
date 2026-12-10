@@ -8,6 +8,7 @@
 // One mutex (s_mx) protects all state. It is never held while calling into NimBLE or LVGL.
 #include "ancs_client.h"
 #include "app_notify.h"
+#include "cjk_font.h"
 #include "hardware_button.h"
 #include "ui_app.h"
 
@@ -639,6 +640,7 @@ void ancs_init(void) {
     s_store = heap_caps_calloc(ANCS_MAX_NOTIFS, sizeof(ancs_notif_t), MALLOC_CAP_SPIRAM);
     if (!s_store) s_store = calloc(ANCS_MAX_NOTIFS, sizeof(ancs_notif_t));
     if (!s_mx || !s_store) { ESP_LOGE(TAG, "out of memory"); s_mx = NULL; return; }
+    ancs_proto_set_glyph_filter(cjk_font_has);          // keep Chinese text (UTF-8) instead of turning it into '?'
     apps_load();
     xTaskCreate(worker, "ancs_wrk", 6144, NULL, 3, &s_wrk);
     ESP_LOGI(TAG, "ANCS client ready");
