@@ -47,12 +47,28 @@ Power button / Back button closes the open app.
 * Optional `servo_mac=AA:BB:CC:DD:EE:FF` in `robot.cfg` talks to one specific receiver; leave it out to auto-discover.
 * Same ESP-NOW rules as Hand / Car: leaves your router while open, no encryption, do not open the Camera tile too.
 
+## Dog
+Home screen icon **Dog** (scroll down, last row, right; the icon is `cobot.svg`). Controls the robot dog directly over ESP-NOW, no router.
+* **Drive screen**: same layout as Car: FORWARD / LEFT / STOP / RIGHT / BACKWARD, SPEED slider, MODE: HOLD / LATCH, GYRO / ZERO
+  (tap the readout line to steer by roll or yaw). **BARK** takes the place of LIGHTS. Letting go / STOP ends the walk with a stand pose.
+* **Gesture screen**: stand, sit, relax, crawl, leap, step fwd / back, four waves, two stretches, bark, beep, volume -/+, obstacle sensor on/off.
+* **BOOT button, one click** switches between the two screens (the volume is not changed while the Dog app is open).
+* **Link**: automatic. The header shows `SEARCH CH n`, then `LINKED CH n` and the distance from the dog's ultrasonic sensor.
+  The watch tries channels 6 (the dog's own access point), 1, 11, then the rest. If the dog joins your router the channel
+  changes and the watch finds it again by itself. Optional `dog_mac=` in `/sdcard/robot.cfg`; normally leave it out.
+* **Dog firmware** (`11-3ESPSEEEDRobotNewN8R8`, ROBOT profile): new `dog_espnow.cpp` receives the packets; new drive gait
+  (`servo_animation_drive`) lets LEFT / RIGHT turn (the old firmware had no turning gait). If LEFT turns the dog right,
+  set `DOG_TURN_INVERT 1` at the top of `dog_espnow.cpp`. The dog stops by itself if packets stop for 0.6 s.
+* Same ESP-NOW rules as Car / Hand / Servo: the watch leaves your router while the app is open, no encryption, do not open the Camera tile too.
+* NOT compiled on hardware: check the turn direction and the turning gait first.
+
 ## ESP-NOW settings (optional file `/sdcard/robot.cfg`)
 ```
 channel=1                    # Wi-Fi channel, 1..13. The receivers must use the same one.
 car_mac=AA:BB:CC:DD:EE:FF    # receiver MAC. Leave out = broadcast to every receiver on the channel.
 hand_mac=AA:BB:CC:DD:EE:FF
 servo_mac=AA:BB:CC:DD:EE:FF  # leave out = auto-discover (Servo app)
+dog_mac=AA:BB:CC:DD:EE:FF    # leave out = auto-discover (Dog app)
 speed=70                     # starting car speed 20..100
 turn_throttle=0              # % of speed kept while LEFT/RIGHT is held (0 = pivot turn)
 roll_sign=1

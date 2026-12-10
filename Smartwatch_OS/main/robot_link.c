@@ -24,6 +24,7 @@ static void cfg_defaults(robot_cfg_t *c) {
     memset(c->car_mac, 0xFF, 6);
     memset(c->hand_mac, 0xFF, 6);
     memset(c->servo_mac, 0xFF, 6);
+    memset(c->dog_mac, 0xFF, 6);
     c->speed = 70;
     c->turn_throttle = 0;
     c->roll_sign = c->pitch_sign = c->yaw_sign = 1;
@@ -57,6 +58,7 @@ static void cfg_load(robot_cfg_t *c) {
         else if (!strcmp(k, "car_mac")) parse_mac(v, c->car_mac);
         else if (!strcmp(k, "hand_mac")) parse_mac(v, c->hand_mac);
         else if (!strcmp(k, "servo_mac")) parse_mac(v, c->servo_mac);
+        else if (!strcmp(k, "dog_mac")) parse_mac(v, c->dog_mac);
         else if (!strcmp(k, "speed")) c->speed = (uint8_t)clampi(atoi(v), 20, 100);
         else if (!strcmp(k, "turn_throttle")) c->turn_throttle = (uint8_t)clampi(atoi(v), 0, 100);
         else if (!strcmp(k, "roll_sign")) c->roll_sign = atoi(v) < 0 ? -1 : 1;
@@ -123,7 +125,14 @@ esp_err_t robot_link_open(robot_kind_t kind) {
         wifi_app_radio_release();
         return e;
     }
-    const uint8_t *want = kind == ROBOT_CAR ? s_cfg.car_mac : (kind == ROBOT_SERVO ? s_cfg.servo_mac : s_cfg.hand_mac);
+    const uint8_t *want = s_cfg.hand_mac;
+    const char *kind_name = "hand";
+    switch (kind) {
+        case ROBOT_CAR:   want = s_cfg.car_mac;   kind_name = "car";   break;
+        case ROBOT_SERVO: want = s_cfg.servo_mac; kind_name = "servo"; break;
+        case ROBOT_DOG:   want = s_cfg.dog_mac;   kind_name = "dog";   break;
+        default: break;
+    }
     memcpy(s_peer, want, 6);
     memcpy(s_default_peer, want, 6);
     esp_now_register_recv_cb(rx_wrapper);
@@ -142,7 +151,7 @@ esp_err_t robot_link_open(robot_kind_t kind) {
     s_open = true;
     s_tx_ok = true;
     ESP_LOGI(TAG, "open: %s -> %02x:%02x:%02x:%02x:%02x:%02x on channel %d",
-             kind == ROBOT_CAR ? "car" : (kind == ROBOT_SERVO ? "servo" : "hand"), s_peer[0], s_peer[1], s_peer[2], s_peer[3], s_peer[4], s_peer[5],
+             kind_name, s_peer[0], s_peer[1], s_peer[2], s_peer[3], s_peer[4], s_peer[5],
              s_cfg.channel);
     return ESP_OK;
 }

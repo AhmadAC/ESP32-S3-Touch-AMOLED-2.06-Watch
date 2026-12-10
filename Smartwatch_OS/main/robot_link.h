@@ -8,6 +8,7 @@
 //     car_mac=AA:BB:CC:DD:EE:FF    # receiver MAC; leave out = broadcast to every receiver on the channel
 //     hand_mac=AA:BB:CC:DD:EE:FF
 //     servo_mac=AA:BB:CC:DD:EE:FF  # servo receiver; leave out = auto-discover on the air (Servo app)
+//     dog_mac=AA:BB:CC:DD:EE:FF    # robot dog; leave out = auto-discover on the air (Dog app)
 //     speed=70                     # starting speed of the car (20..100)
 //     turn_throttle=0              # % of speed kept while LEFT/RIGHT is held (0 = pivot turn)
 //     roll_sign=1  pitch_sign=1  yaw_sign=1     # set to -1 to flip an IMU axis
@@ -59,17 +60,56 @@ typedef struct __attribute__((packed)) {
     uint8_t channel;    // STATUS: Wi-Fi channel the servo receiver is on
 } servo_packet_t;
 
+// Dog app (robot dog firmware: main/dog_espnow.cpp). Same discovery scheme as the Servo app:
+//   DISCOVER  watch -> broadcast   "is a dog out there?" (sent while the watch hops over the Wi-Fi channels)
+//   CTRL      watch -> dog         throttle / steer / speed (same meaning as the car) + gesture, 20 packets per second
+//   STATUS    dog -> watch         answer to DISCOVER, then a heartbeat; carries the channel, distance and volume
+#define DOG_PKT_DISCOVER        1
+#define DOG_PKT_CTRL            2
+#define DOG_PKT_STATUS          3
+#define DOG_FLAG_SAFETY_LOCK    0x01   // STATUS flags: the obstacle sensor locked the dog
+#define DOG_FLAG_SENSOR_ARMED   0x02   // STATUS flags: obstacle safety is armed
+
+// Gestures (CTRL.gesture). The dog runs one once per new CTRL.gseq.
+enum {
+    DOG_G_NONE = 0,
+    DOG_G_STAND, DOG_G_SIT, DOG_G_RELAX,
+    DOG_G_CRAWL, DOG_G_LEAP, DOG_G_STEP_FWD, DOG_G_STEP_BACK,
+    DOG_G_WAVE_L, DOG_G_WAVE_R, DOG_G_WAVE_BL, DOG_G_WAVE_BR,
+    DOG_G_STRETCH_DOWN, DOG_G_STRETCH_BACK,
+    DOG_G_BARK, DOG_G_BEEP, DOG_G_VOL_DOWN, DOG_G_VOL_UP,
+    DOG_G_SENSOR_TOGGLE,
+    DOG_G_COUNT
+};
+
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','D'
+    uint8_t type;       // DOG_PKT_*
+    uint8_t seq;
+    int8_t  throttle;   // CTRL: -100 (back) .. +100 (forward), already scaled by speed
+    int8_t  steer;      // CTRL: -100 (left) .. +100 (right)
+    uint8_t cmd;        // CTRL: 0 stop, 1 forward, 2 back, 3 left, 4 right
+    uint8_t speed;      // CTRL: 0..100
+    uint8_t gesture;    // CTRL: DOG_G_*, non-zero for ~350 ms after a gesture button press
+    uint8_t gseq;       // CTRL: changes with every new gesture press
+    uint8_t chan;       // STATUS: Wi-Fi channel the dog is on
+    uint8_t dist;       // STATUS: ultrasonic distance in cm, 255 = unknown
+    uint8_t vol;        // STATUS: speaker volume 0..100
+    uint8_t flags;      // STATUS: DOG_FLAG_*
+} dog_packet_t;
+
 typedef struct {
     uint8_t channel;
     uint8_t car_mac[6];
     uint8_t hand_mac[6];
     uint8_t servo_mac[6];
+    uint8_t dog_mac[6];
     uint8_t speed;
     uint8_t turn_throttle;
     int8_t  roll_sign, pitch_sign, yaw_sign;
 } robot_cfg_t;
 
-typedef enum { ROBOT_CAR = 0, ROBOT_HAND = 1, ROBOT_SERVO = 2 } robot_kind_t;
+typedef enum { ROBOT_CAR = 0, ROBOT_HAND = 1, ROBOT_SERVO = 2, ROBOT_DOG = 3 } robot_kind_t;
 
 // Called from the Wi-Fi task for every received ESP-NOW frame: copy the data and return quickly.
 typedef void (*robot_link_rx_cb_t)(const uint8_t *src_mac, const uint8_t *data, int len);
@@ -81,7 +121,7 @@ bool      robot_link_is_open(void);
 esp_err_t robot_link_send(const void *pkt, size_t len);
 bool      robot_link_tx_ok(void);                   // last esp_now_send() was accepted by the radio
 
-// Discovery helpers (Servo app)
+// Discovery helpers (Servo and Dog app)
 void      robot_link_set_rx_cb(robot_link_rx_cb_t cb);
 esp_err_t robot_link_set_peer(const uint8_t mac[6]);   // send to this MAC from now on; NULL = back to the configured / broadcast peer
 esp_err_t robot_link_set_channel(uint8_t channel);     // hop the radio to another Wi-Fi channel (1..13)

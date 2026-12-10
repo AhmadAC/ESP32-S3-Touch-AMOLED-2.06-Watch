@@ -3,7 +3,8 @@
 // Native vector-style home screen. Each app is a rounded tile with a glyph
 // composed of LVGL primitives, so it always renders (no image assets needed).
 #include "launcher_icons.h"
-#include "apps_hub.h"     // apps_open_notify (the Notify icon is wired here, so the call signature stays unchanged)
+#include "apps_hub.h"     // apps_open_notify / apps_open_dog (the Notify and Dog icons are wired here, so the call signature stays unchanged)
+#include "dog_icon.h"     // cobot.svg rendered as an image
 #include <stddef.h>
 
 #define ICON_SIZE    130
@@ -136,6 +137,15 @@ static void glyph_notify(lv_obj_t * t, lv_color_t tile_col) {
     (void)tile_col;
 }
 
+// The Dog tile is the one exception to "plain LVGL shapes": it shows the cobot.svg artwork as an image (dog_icon.c).
+static void glyph_dog(lv_obj_t * t, lv_color_t tile_col) {
+    (void)tile_col;
+    lv_obj_t * img = lv_image_create(t);
+    lv_image_set_src(img, &dog_icon);
+    lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);   // taps go to the tile
+    lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
+}
+
 // ---- tile + label -----------------------------------------------------------
 
 static void make_app(lv_obj_t * parent, int x, int y, lv_color_t col, const char * name,
@@ -189,6 +199,7 @@ void launcher_icons_create(lv_obj_t * parent,
     make_app(page, COL_LEFT,  ROW_4,      lv_color_hex(0x3949AB), "Car",      glyph_car,      on_car);
     make_app(page, COL_RIGHT, ROW_4,      lv_color_hex(0x00ACC1), "Servo",    glyph_servo,    on_servo);
     make_app(page, COL_LEFT,  ROW_5,      lv_color_hex(0xFB8C00), "Notify",   glyph_notify,   apps_open_notify);
+    make_app(page, COL_RIGHT, ROW_5,      lv_color_hex(0x1E293B), "Dog",      glyph_dog,      apps_open_dog);
 
     lv_obj_t * pad = lv_obj_create(page);                   // empty spacer: room to scroll the last row clear
     lv_obj_remove_style_all(pad);

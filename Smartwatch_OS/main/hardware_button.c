@@ -5,6 +5,7 @@
 #include "ui_app.h"
 #include "camera_recv.h"
 #include "image_viewer.h"
+#include "app_dog.h"
 #include "mp3_player.h"
 #include "low_power.h"
 #include "file_explorer.h"
@@ -19,6 +20,7 @@
 #include "esp_timer.h"
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
+#include "nvs.h"
 
 #define BOOT_BUTTON_PIN  GPIO_NUM_0
 static const char *TAG = "HW_BUTTON";
@@ -67,6 +69,23 @@ static gesture_t acc_poll(click_acc_t *a, uint32_t now) { return acc_poll_n(a, n
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
+// "Charging screen" switch (phone app / saved in NVS). On: screen "off" on a charger shows the dimmed charge arc.
+// Off: the panel really goes dark on a charger too (and the watch may enter low-power mode while charging).
+static volatile bool s_chg_scr = true;
+
+bool charge_screen_enabled(void) { return s_chg_scr; }
+
+void charge_screen_set(bool on) {
+    s_chg_scr = on;                                        // button_task applies it within a second if the screen is off
+    nvs_handle_t h;
+    if (nvs_open("smartwatch", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "chg_scr", on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "Charging screen %s", on ? "enabled" : "disabled");
+}
+
 void screen_set_on(bool on) {
     if (on == is_screen_on) return;
     is_screen_on = on;
@@ -80,7 +99,7 @@ void screen_set_on(bool on) {
         ui_user_activity();
     } else {
         ui_brightness_screen_hide();
-        if (axp2101_is_vbus_good()) {
+        if (s_chg_scr && axp2101_is_vbus_good()) {
             // On a charger the screen is not really dark: show the charge arc, dimmed (AMOLED, at night).
             ui_charge_screen_show(true);
             brightness_preview(CHARGE_SCREEN_BRIGHTNESS);
@@ -140,6 +159,9 @@ static void button_task(void *pvParameters) {
                         acc_add(&boot_pic_acc, now);
                     } else if (ui_is_camera_active()) {
                         acc_add(&boot_cam_acc, now);
+                    } else if (app_dog_is_open()) {
+                        ESP_LOGI(TAG, "BOOT: click -> Dog app: switch drive / gesture screen");
+                        app_dog_boot_click();
                     } else if (boot_clicks == 0) {
                         vol_before = volume_get();
                         if (volume_is_muted()) volume_set(vol_before);
@@ -277,13 +299,13 @@ static void button_task(void *pvParameters) {
         if (!is_screen_on && (uint32_t)(now - chg_check_ms) >= 1000) {
             chg_check_ms = now;
             bool vbus = axp2101_is_vbus_good();
-            if (vbus && !ui_charge_screen_active()) {
+            if (vbus && s_chg_scr && !ui_charge_screen_active()) {
                 low_power_exit();
                 ui_charge_screen_show(true);
                 vTaskDelay(pdMS_TO_TICKS(80));
                 brightness_backlight_on();
                 brightness_preview(CHARGE_SCREEN_BRIGHTNESS);
-            } else if (!vbus && ui_charge_screen_active()) {
+            } else if ((!vbus || !s_chg_scr) && ui_charge_screen_active()) {
                 ui_charge_screen_show(false);
                 brightness_backlight_off();
             }
@@ -302,6 +324,12 @@ static void button_task(void *pvParameters) {
 }
 
 void init_hardware_button(void) {
+    nvs_handle_t nh;
+    if (nvs_open("smartwatch", NVS_READONLY, &nh) == ESP_OK) {
+        uint8_t v = 1;
+        if (nvs_get_u8(nh, "chg_scr", &v) == ESP_OK) s_chg_scr = (v != 0);
+        nvs_close(nh);
+    }
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << BOOT_BUTTON_PIN),
         .mode = GPIO_MODE_INPUT,

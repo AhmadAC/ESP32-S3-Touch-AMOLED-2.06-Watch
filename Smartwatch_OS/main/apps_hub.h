@@ -1,6 +1,6 @@
 // File: Smartwatch_OS/main/apps_hub.h
 //
-// Small "app" framework for the extra launcher apps (Recorder, Hand, Car, Servo, Notify).
+// Small "app" framework for the extra launcher apps (Recorder, Hand, Car, Servo, Notify, Dog).
 // Each app is a full-screen LVGL overlay with a Back button; only one can be open at a time.
 // Everything here runs in the LVGL context (event callbacks / timers), so no extra locking is needed.
 #ifndef APPS_HUB_H
@@ -15,11 +15,12 @@ void apps_open_hand(lv_event_t *e);
 void apps_open_car(lv_event_t *e);
 void apps_open_servo(lv_event_t *e);
 void apps_open_notify(lv_event_t *e);   // app_notify.c: iPhone notifications (ANCS)
+void apps_open_dog(lv_event_t *e);      // app_dog.c: robot dog over ESP-NOW (drive screen + gesture screen)
 
 // Used by ui_app.c / hardware_button.c
 bool apps_back(void);               // close the open app (power button); false if none is open
 bool apps_active(void);
-bool apps_keep_screen_on(void);     // Hand / Car: the screen must not time out while driving
+bool apps_keep_screen_on(void);     // Hand / Car / Dog: the screen must not time out while driving
 bool apps_busy(void);               // recording or ESP-NOW running: do not enter low-power mode
 
 // Used by the app modules

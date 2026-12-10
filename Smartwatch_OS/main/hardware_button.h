@@ -13,6 +13,7 @@
 //   BOOT (GPIO0)
 //     1 click  -> volume up      2 clicks -> volume down
 //     (picture viewer open: 1 click -> previous picture, 2 quick clicks -> next picture)
+//     (Dog app open: 1 click -> switch between the drive screen and the gesture screen, volume is not changed)
 //     hold 0.8 s -> mute / un-mute
 //     display off: wakes the display
 #ifndef HARDWARE_BUTTON_H
@@ -26,5 +27,9 @@ void init_hardware_button(void);
 
 // Single place that turns the panel (and touch input) on or off.
 void screen_set_on(bool on);
+
+// Charging screen on/off (saved in NVS, default on). Off: "screen off" on a charger is really dark.
+bool charge_screen_enabled(void);
+void charge_screen_set(bool on);
 
 #endif // HARDWARE_BUTTON_H
