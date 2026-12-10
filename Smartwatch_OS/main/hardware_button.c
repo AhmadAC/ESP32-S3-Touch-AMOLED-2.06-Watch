@@ -6,6 +6,7 @@
 #include "camera_recv.h"
 #include "image_viewer.h"
 #include "app_dog.h"
+#include "video_player.h"
 #include "mp3_player.h"
 #include "low_power.h"
 #include "file_explorer.h"
@@ -159,6 +160,9 @@ static void button_task(void *pvParameters) {
                         acc_add(&boot_pic_acc, now);
                     } else if (ui_is_camera_active()) {
                         acc_add(&boot_cam_acc, now);
+                    } else if (video_player_is_open()) {
+                        ESP_LOGI(TAG, "BOOT: click -> video play / pause");
+                        video_player_boot_click();
                     } else if (app_dog_is_open()) {
                         ESP_LOGI(TAG, "BOOT: click -> Dog app: switch drive / gesture screen");
                         app_dog_boot_click();

@@ -1012,12 +1012,12 @@ void ui_brightness_screen_show(void) {
     lv_obj_set_style_bg_color(br_slider, lv_color_white(), LV_PART_KNOB);
     lv_obj_add_event_cb(br_slider, br_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    // Quick presets: 5 / 50 / 70 / 100 %
-    static const int PRESETS[4] = { 5, 50, 70, 100 };
-    for (int i = 0; i < 4; i++) {
+    // Quick presets: 5 / 25 / 50 / 70 / 100 %
+    static const int PRESETS[5] = { 5, 25, 50, 70, 100 };
+    for (int i = 0; i < 5; i++) {
         lv_obj_t * pb = lv_button_create(br_root);
-        lv_obj_set_size(pb, 84, 54);
-        lv_obj_align(pb, LV_ALIGN_TOP_LEFT, 25 + i * 92, 330);
+        lv_obj_set_size(pb, 70, 54);
+        lv_obj_align(pb, LV_ALIGN_TOP_LEFT, 14 + i * 78, 330);
         lv_obj_set_style_bg_color(pb, lv_color_make(40, 40, 46), 0);
         lv_obj_set_style_radius(pb, 27, 0);
         lv_obj_set_style_shadow_width(pb, 0, 0);

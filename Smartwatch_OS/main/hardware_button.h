@@ -13,6 +13,7 @@
 //   BOOT (GPIO0)
 //     1 click  -> volume up      2 clicks -> volume down
 //     (picture viewer open: 1 click -> previous picture, 2 quick clicks -> next picture)
+//     (video player open: 1 click -> play / pause, volume is not changed)
 //     (Dog app open: 1 click -> switch between the drive screen and the gesture screen, volume is not changed)
 //     hold 0.8 s -> mute / un-mute
 //     display off: wakes the display

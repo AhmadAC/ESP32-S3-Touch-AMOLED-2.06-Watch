@@ -30,6 +30,7 @@
 #include "ui_app.h"
 #include "image_viewer.h"
 #include "mp3_player.h"
+#include "video_player.h"
 #include "file_browser.h"
 #include "verbose_log.h"
 
@@ -773,7 +774,8 @@ static void mjpeg_play_task(void *arg) {
     vTaskDelete(NULL);
 }
 
-static void view_mjpeg_file(const char *filepath) {
+// Superseded by video_player.c (kept for reference, no longer called)
+__attribute__((unused)) static void view_mjpeg_file(const char *filepath) {
     if (mjpeg_playing || wav_playing) {
         stop_file_explorer_media();
         vTaskDelay(pdMS_TO_TICKS(150));
@@ -824,8 +826,8 @@ static void explorer_open_file(const char *path) {
         play_wav_file(path);
     } else if (strcasecmp(ext, ".mp3") == 0) {
         mp3_player_open(explorer_container, path);
-    } else if (strcasecmp(ext, ".mjp") == 0 || strcasecmp(ext, ".mjpeg") == 0) {
-        view_mjpeg_file(path);
+    } else if (strcasecmp(ext, ".mjp") == 0 || strcasecmp(ext, ".mjpeg") == 0 || strcasecmp(ext, ".mjpg") == 0) {
+        video_player_open(explorer_container, path);
     } else if (strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0 ||
                strcasecmp(ext, ".png") == 0) {
         image_viewer_open(explorer_container, path);
@@ -874,6 +876,7 @@ void close_file_explorer(void) {
     vlog_trace(TAG, "close_file_explorer");
     mp3_player_close();
     image_viewer_close();
+    video_player_close();
     stop_file_explorer_media();
     if (explorer_container != NULL) {
         lv_obj_add_flag(explorer_container, LV_OBJ_FLAG_HIDDEN);
@@ -890,7 +893,7 @@ void stop_file_explorer_media(void) {
 }
 
 bool file_explorer_media_active(void) {
-    return wav_playing || mjpeg_playing;
+    return wav_playing || mjpeg_playing || video_player_is_playing();
 }
 
 bool file_explorer_back(void) {
@@ -898,6 +901,7 @@ bool file_explorer_back(void) {
                (int)mp3_player_is_open(), (int)image_viewer_is_open());
     if (text_viewer) { close_text_viewer_cb(NULL); return true; }
     if (img_viewer)  { close_img_viewer_cb(NULL);  return true; }
+    if (video_player_is_open()) { video_player_close(); return true; }
     if (mp3_player_is_open())   { mp3_player_close();   return true; }
     if (image_viewer_is_open()) { image_viewer_close(); return true; }
     return file_browser_back();

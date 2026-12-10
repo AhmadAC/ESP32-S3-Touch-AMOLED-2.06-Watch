@@ -77,8 +77,8 @@ static const char *symbol_for(const entry_t *en) {
     const char *ext = strrchr(en->name, '.');
     if (ext) {
         if (!strcasecmp(ext, ".mp3") || !strcasecmp(ext, ".wav")) return LV_SYMBOL_AUDIO;
-        if (!strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg") || !strcasecmp(ext, ".mjp") ||
-            !strcasecmp(ext, ".mjpeg") || !strcasecmp(ext, ".png")) return LV_SYMBOL_IMAGE;
+        if (!strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg") || !strcasecmp(ext, ".png")) return LV_SYMBOL_IMAGE;
+        if (!strcasecmp(ext, ".mjp") || !strcasecmp(ext, ".mjpeg") || !strcasecmp(ext, ".mjpg")) return LV_SYMBOL_VIDEO;
     }
     return LV_SYMBOL_FILE;
 }
