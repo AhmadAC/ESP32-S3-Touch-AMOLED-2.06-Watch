@@ -23,7 +23,13 @@ typedef struct {
 
 // Reads the PMU once and fills `out`. Returns false if the PMU couldn't be read
 // (keep showing the previous value in that case).
+// out->percent is THE battery number of the watch: smoothed, never jumps (see battery.c). `tracker` may be NULL;
+// only its alpha is used, the filter state lives inside battery.c so every caller shares one value.
 bool battery_poll(battery_tracker_t *tracker, battery_status_t *out);
+
+// The same shared number for screens that do not poll themselves (charging arc, phone status).
+// -1 = no battery / unknown. Safe from any task; it polls the PMU itself when the last poll is older than ~8 s.
+int  battery_percent_shown(void);
 int  battery_voltage_to_percent(float volts);
 bool axp2101_is_vbus_good(void);
 int  axp2101_get_gauge_percentage(void);   // -1 on I2C error

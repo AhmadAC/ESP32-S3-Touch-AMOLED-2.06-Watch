@@ -1,12 +1,17 @@
 // File: Smartwatch_OS/main/video_player.c
 //
-// MJPEG video player, see video_player.h.
+// MJPEG + raw RGB565 video player, see video_player.h.
 //
 //   LVGL task : builds the screen, handles taps, owns the lv objects
 //   vid_task  : reads frames from the SD card, decodes them with the ROM tjpgd into one of two
 //               RGB565 buffers, then swaps the image source under the display lock (no tearing)
 //
-// File format: JPEG frames glued together. A frame ends with FF D9; that byte pair cannot occur inside
+// Two file types:
+//   .mjpeg/.mjpg/.mjp : JPEG frames glued together (vid_task decodes them with the ROM tjpgd)
+//   .bin/.rgb565      : raw RGB565 frames glued together, no header (raw_task, no decoder at all: the
+//                       frame is read from the card straight into the display buffer, bytes swapped, shown)
+//
+// MJPEG file format: JPEG frames glued together. A frame ends with FF D9; that byte pair cannot occur inside
 // entropy-coded data (FF is always stuffed with 00 there), and the header segments are skipped by length,
 // so the frame splitter below cannot be fooled by a thumbnail or comment that contains FF D9.
 #include "video_player.h"
@@ -22,6 +27,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <ctype.h>
 
 static const char *TAG = "VIDEO";
 
@@ -38,6 +45,12 @@ static const char *TAG = "VIDEO";
 #define MAX_FPS        30
 #define CTRL_HIDE_MS   3500
 #define MAX_BAD_FRAMES 40                // this many undecodable frames in a row -> give up
+#define RAW_DEF_W      410               // raw .bin files carry no header: size / fps come from the file name
+#define RAW_DEF_H      502               //   (matrix_410x502_12fps.bin), these are used when the name has none
+#define RAW_MAX_FAILS  3                 // this many failed frame reads in a row -> "SD read error"
+#ifndef RAW_BIG_ENDIAN
+#define RAW_BIG_ENDIAN 1                 // the exporter writes each pixel high byte first; set 0 for little-endian files
+#endif
 
 // ---------------------------------------------------------------- state shared with the task
 static lv_obj_t *s_root, *s_img, *s_msg, *s_ctrl, *s_play_lbl, *s_loop_btn, *s_bar;
@@ -60,6 +73,23 @@ void video_player_boot_click(void) {
     if (!s_root) return;
     if (s_ended)       { s_restart = true; s_ended = false; s_paused = false; }
     else               s_paused = !s_paused;
+}
+
+// ---------------------------------------------------------------- file type
+static bool ext_is(const char *path, const char *ext) {
+    const char *slash = strrchr(path, '/');
+    const char *dot = strrchr(path, '.');
+    if (!dot || (slash && dot < slash)) return false;
+    return strcasecmp(dot, ext) == 0;
+}
+
+static bool is_raw_path(const char *path) {
+    return ext_is(path, ".bin") || ext_is(path, ".rgb565");
+}
+
+bool video_player_supports(const char *path) {
+    if (!path) return false;
+    return ext_is(path, ".mjpeg") || ext_is(path, ".mjpg") || ext_is(path, ".mjp") || is_raw_path(path);
 }
 
 // ---------------------------------------------------------------- frame reader
@@ -400,6 +430,190 @@ out:
     vTaskDelete(NULL);
 }
 
+// ---------------------------------------------------------------- raw RGB565 playback (.bin / .rgb565)
+//
+// A raw file is frame after frame of width*height*2 bytes, nothing else. Width, height and fps come from
+// the file name ("matrix_410x502_12fps.bin" is what the exporter page writes); without them 410x502 at
+// 12 fps is assumed. There is no decoder: every frame is one read from the card into the display buffer,
+// a byte swap (the file is high byte first, LVGL wants native little-endian words), then shown.
+// Frames are skipped with fseek, so a card that is too slow for the frame rate costs nothing extra.
+
+// "name_410x502_12fps.bin" -> w=410 h=502 fps=12. A part that is missing leaves the value as it was.
+static void raw_parse_name(const char *path, int *w, int *h, int *fps) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    for (const char *p = base; *p; p++) {
+        if (!isdigit((unsigned char)*p)) continue;
+        char *e = NULL;
+        long a = strtol(p, &e, 10);
+        if ((*e == 'x' || *e == 'X') && isdigit((unsigned char)e[1])) {
+            char *e2 = NULL;
+            long b = strtol(e + 1, &e2, 10);
+            if (a >= 1 && a <= 4096 && b >= 1 && b <= 4096) { *w = (int)a; *h = (int)b; }
+            e = e2;
+        } else if (strncasecmp(e, "fps", 3) == 0) {
+            if (a >= 1 && a <= MAX_FPS) *fps = (int)a;
+        }
+        p = e - 1;                                    // the loop increment moves on to the first char after the number
+    }
+}
+
+// n pixels, 4-byte aligned buffer. Swaps the two bytes of every 16-bit pixel.
+static void raw_swap565(uint16_t *px, size_t n) {
+#if RAW_BIG_ENDIAN
+    uint32_t *q = (uint32_t *)px;
+    size_t n2 = n / 2;
+    for (size_t i = 0; i < n2; i++) {
+        uint32_t v = q[i];
+        q[i] = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+    }
+    if (n & 1) px[n - 1] = __builtin_bswap16(px[n - 1]);
+#else
+    (void)px; (void)n;
+#endif
+}
+
+// Small frames are shown doubled: src is w*h pixels as stored in the file, dst is (2w)*(2h) native pixels.
+static void raw_double565(const uint16_t *src, uint16_t *dst, int w, int h) {
+    for (int y = 0; y < h; y++) {
+        const uint16_t *s = src + (size_t)y * w;
+        uint32_t *d0 = (uint32_t *)(dst + (size_t)(y * 2) * (w * 2));
+        uint32_t *d1 = d0 + w;
+        for (int x = 0; x < w; x++) {
+#if RAW_BIG_ENDIAN
+            uint32_t px = __builtin_bswap16(s[x]);
+#else
+            uint32_t px = s[x];
+#endif
+            uint32_t v = px | (px << 16);
+            d0[x] = v;
+            d1[x] = v;
+        }
+    }
+}
+
+static void raw_task(void *arg) {
+    job_t *job = (job_t *)arg;
+    const uint32_t gen = job->gen;
+    int w = RAW_DEF_W, h = RAW_DEF_H, fps = DEF_FPS;
+    raw_parse_name(job->path, &w, &h, &fps);
+    FILE *f = fopen(job->path, "rb");
+    ESP_LOGI(TAG, "play raw %s (%s)", job->path, f ? "opened" : "cannot open");
+    free(job->path);
+    free(job);
+
+    uint8_t *stg = NULL;                              // staging buffer, only for frames that are shown doubled
+    long sz = 0;
+    uint64_t fsize = 0, fbytes = 0;
+    uint32_t nframes = 0, idx = 0;
+    int up = 1, ow = 0, oh = 0, back = 0, shown = 0, fails = 0;
+    int64_t period = 1000000 / fps, t_next = 0;
+
+    if (!f) { ui_msg(gen, "Cannot open the file", true); goto out; }
+    if (w > SCR_W || h > SCR_H) { ui_msg(gen, "Frame size in the file name is bigger than the screen", true); goto out; }
+
+    fseek(f, 0, SEEK_END);
+    sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    fsize = sz < 0 ? 0x7FFFFFFFULL : (uint64_t)sz;    // fseek / ftell here are 32 bit: play at most the first 2 GB
+    if (fsize > 0x7FFFFFFFULL) fsize = 0x7FFFFFFFULL;
+    fbytes = (uint64_t)w * h * 2;
+    nframes = (uint32_t)(fsize / fbytes);
+    if (nframes == 0) { ui_msg(gen, "File is smaller than one frame. Name it like matrix_410x502_12fps.bin", true); goto out; }
+    if (fsize % fbytes) ESP_LOGW(TAG, "file size is not a multiple of the frame size (%llu B): wrong size in the name?",
+                                 (unsigned long long)fbytes);
+
+    up = (w * 2 <= SCR_W + 2 && h * 2 <= SCR_H + 2) ? 2 : 1;
+    ow = w * up; oh = h * up;
+    for (int i = 0; i < 2; i++) {
+        s_buf[i] = (uint16_t *)heap_caps_aligned_alloc(64, (size_t)ow * oh * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_buf[i]) { ui_msg(gen, "Out of memory", true); goto out; }
+        memset(s_buf[i], 0, (size_t)ow * oh * 2);
+        make_dsc(i, ow, oh);
+    }
+    if (up == 2) {
+        stg = (uint8_t *)heap_caps_aligned_alloc(64, (size_t)fbytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!stg) { ui_msg(gen, "Out of memory", true); goto out; }
+    }
+    period = 1000000 / fps;
+    ESP_LOGI(TAG, "raw video %dx%d, x%d, %d fps, %u frames, file %llu B", w, h, up, fps, (unsigned)nframes,
+             (unsigned long long)fsize);
+    t_next = esp_timer_get_time();
+
+    while (!s_stop) {
+        if (s_restart) { s_restart = false; idx = 0; fseek(f, 0, SEEK_SET); t_next = esp_timer_get_time(); }
+        if (s_paused) {
+            vTaskDelay(pdMS_TO_TICKS(40));
+            t_next = esp_timer_get_time();
+            continue;
+        }
+        if (idx >= nframes) {                         // end of the video
+            if (s_loop) { idx = 0; fseek(f, 0, SEEK_SET); continue; }
+            s_permille = 1000;
+            s_ended = true;
+            s_paused = true;
+            continue;
+        }
+
+        // one frame from the card, in chunks so that closing the player never waits for a whole frame
+        uint8_t *dst = (up == 1) ? (uint8_t *)s_buf[back] : stg;
+        size_t got = 0;
+        while (got < fbytes && !s_stop) {
+            size_t want = (size_t)(fbytes - got);
+            if (want > RD_CHUNK) want = RD_CHUNK;
+            size_t n = fread(dst + got, 1, want, f);
+            if (n == 0) break;
+            got += n;
+        }
+        if (s_stop) break;
+        if (got < fbytes) {                           // card error or truncated file
+            if (++fails >= RAW_MAX_FAILS) { ui_msg(gen, "SD card read error", true); goto out; }
+            idx = nframes;                            // the next pass loops / ends and seeks back to a clean position
+            continue;
+        }
+        fails = 0;
+        idx++;
+        s_permille = (int)(((uint64_t)idx * 1000ULL) / nframes);
+
+        if (up == 1) raw_swap565(s_buf[back], (size_t)w * h);
+        else         raw_double565((const uint16_t *)stg, s_buf[back], w, h);
+
+        if (ui_show(gen, back, shown == 0)) { back ^= 1; shown++; }
+        else if (!s_root || gen != s_gen) break;
+
+        // pacing: wait for the next frame time; when behind, skip frames by seeking over them
+        t_next += period;
+        int64_t now = esp_timer_get_time();
+        if (now < t_next) {
+            int ms = (int)((t_next - now) / 1000);
+            if (ms > 0) vTaskDelay(pdMS_TO_TICKS(ms));
+            else taskYIELD();
+        } else {
+            int64_t lag = now - t_next;
+            if (lag > 600000) {
+                t_next = now;                         // far behind (card stall): restart the clock instead of racing
+            } else {
+                uint32_t skip = (uint32_t)(lag / period);
+                if (skip > 0) {
+                    if (skip > nframes - idx) skip = nframes - idx;
+                    idx += skip;
+                    t_next += (int64_t)skip * period;
+                    fseek(f, (long)((uint64_t)idx * fbytes), SEEK_SET);
+                }
+            }
+            vTaskDelay(1);                            // let idle / LVGL run
+        }
+    }
+
+out:
+    if (f) fclose(f);
+    if (stg) heap_caps_free(stg);
+    ESP_LOGI(TAG, "raw stopped after %d frames", shown);
+    release_bufs();
+    s_task_running = false;
+    vTaskDelete(NULL);
+}
+
 // ---------------------------------------------------------------- UI
 static void show_ctrl(bool on) {
     if (!s_ctrl) return;
@@ -537,7 +751,7 @@ void video_player_open(lv_obj_t *parent, const char *path) {
     char *dup = strdup(path);
     if (job) { job->path = dup; job->gen = s_gen; }      // the task reads these as soon as it starts
     s_task_running = true;
-    if (!job || !dup || xTaskCreate(vid_task, "vid_play", 6144, job, 4, NULL) != pdPASS) {
+    if (!job || !dup || xTaskCreate(is_raw_path(path) ? raw_task : vid_task, "vid_play", 6144, job, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "cannot start the playback task");
         free(job); free(dup);
         s_task_running = false;

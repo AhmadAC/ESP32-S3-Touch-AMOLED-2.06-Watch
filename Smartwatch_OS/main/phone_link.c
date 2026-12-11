@@ -81,7 +81,7 @@ static int build_status(char *out, size_t max, bool with_key) {
     char ssid[33] = "", ip[16] = "";
     const char *mode = "off";
     wifi_app_link_info(ssid, sizeof(ssid), ip, sizeof(ip), &mode);
-    int bat = axp2101_get_gauge_percentage();
+    int bat = battery_percent_shown();            // same number as the watch screens
     bool chg = axp2101_is_charging();
 
     cJSON *j = cJSON_CreateObject();

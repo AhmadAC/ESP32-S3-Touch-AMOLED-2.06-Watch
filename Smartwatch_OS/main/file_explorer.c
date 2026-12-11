@@ -826,7 +826,7 @@ static void explorer_open_file(const char *path) {
         play_wav_file(path);
     } else if (strcasecmp(ext, ".mp3") == 0) {
         mp3_player_open(explorer_container, path);
-    } else if (strcasecmp(ext, ".mjp") == 0 || strcasecmp(ext, ".mjpeg") == 0 || strcasecmp(ext, ".mjpg") == 0) {
+    } else if (video_player_supports(path)) {            // .mjpeg / .mjpg / .mjp and raw .bin / .rgb565
         video_player_open(explorer_container, path);
     } else if (strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0 ||
                strcasecmp(ext, ".png") == 0) {

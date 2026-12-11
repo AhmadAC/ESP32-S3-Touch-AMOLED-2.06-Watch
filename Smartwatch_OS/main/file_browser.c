@@ -3,6 +3,7 @@
 #include "ui_app.h"
 #include "esp_log.h"
 #include "verbose_log.h"
+#include "video_player.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
@@ -78,7 +79,7 @@ static const char *symbol_for(const entry_t *en) {
     if (ext) {
         if (!strcasecmp(ext, ".mp3") || !strcasecmp(ext, ".wav")) return LV_SYMBOL_AUDIO;
         if (!strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg") || !strcasecmp(ext, ".png")) return LV_SYMBOL_IMAGE;
-        if (!strcasecmp(ext, ".mjp") || !strcasecmp(ext, ".mjpeg") || !strcasecmp(ext, ".mjpg")) return LV_SYMBOL_VIDEO;
+        if (video_player_supports(en->name)) return LV_SYMBOL_VIDEO;
     }
     return LV_SYMBOL_FILE;
 }

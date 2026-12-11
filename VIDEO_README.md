@@ -18,3 +18,24 @@ comment or thumbnail containing FF D9 cannot cut a frame in half.
 
 **Tested on a PC** (`video_player.c` built with a fake tjpgd): frame splitting with junk, a fake thumbnail and tiny read chunks,
 fps comment, 2x doubling geometry, skipping when the decoder is slow, oversize pictures, looping. Not built with ESP-IDF here.
+
+## Raw RGB565 videos (.bin / .rgb565)
+
+**Watch:** File Explorer -> tap a `.bin` (or `.rgb565`) file. Same controls as the MJPEG player (tap = controls, BOOT = play / pause,
+POWER or X = close, loop on/off, progress bar).
+
+* **File format:** frame after frame of `width * height * 2` bytes, no header, each pixel as RGB565 with the **high byte first**.
+  This is exactly what "Raw RGB565 Stream (.bin)" in the matrix exporter page writes. If you make files some other way
+  and they are little-endian, set `RAW_BIG_ENDIAN` to 0 at the top of `video_player.c`.
+* **Size and fps come from the file name**, because the file has no header: `matrix_410x502_12fps.bin` = 410x502 at 12 fps.
+  A name without them is played as 410x502 at 12 fps. Keep the exporter's name when you copy the file to the card.
+  If the size in the name is wrong the picture is skewed or garbled; if the file is smaller than one frame the player says so.
+* **No decoder:** a frame is read from the card into the display buffer, its bytes are swapped, and LVGL shows it. Frames of
+  205x251 or smaller are shown doubled (pixel replication), 410x502 frames 1:1. Frames bigger than the screen are refused.
+* **Speed is limited by the SD card, not the CPU.** One 410x502 frame is 411,280 bytes, so 12 fps needs about 4.9 MB/s.
+  The card is mounted in SPI mode at 20 MHz (`sd_card.c`), which is usually well below that, so a full-size clip will play at the
+  right speed but show only some of the frames (skipped with `fseek`, so skipping is free). A 205x251 clip at 12 fps needs 1.2 MB/s.
+* Files above 2 GB play only their first 2 GB (FAT32 `fseek` limit in this build).
+
+**Code:** `video_player.c/.h` (`raw_task`, `video_player_supports()`), `file_explorer.c` and `file_browser.c` (use
+`video_player_supports()` instead of their own extension lists). `CMakeLists.txt` is unchanged.

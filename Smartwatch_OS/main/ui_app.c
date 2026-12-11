@@ -1051,7 +1051,7 @@ bool ui_charge_screen_active(void) { return ch_root != NULL; }
 static void ch_update(void) {
     if (!ch_root) return;
     static int last = -1;
-    int p = axp2101_get_gauge_percentage();
+    int p = battery_percent_shown();                           // the same number the top-right icon shows
     if (p < 0) p = (last >= 0) ? last : 0;                     // I2C hiccup: keep the last value
     last = p;
     lv_color_t col = (p >= 50) ? lv_color_make(0, 220, 90)     // green
@@ -1353,14 +1353,12 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
     };
     static battery_status_t batt_status = { .percent = -1 };
     static uint32_t battery_ticks_to_poll = 0;
-    static uint8_t  battery_polls_done = 0;
 
     if (battery_ticks_to_poll == 0) {
         battery_status_t fresh;
         if (battery_poll(&my_battery, &fresh)) batt_status = fresh;
         update_battery_indicator(&batt_status);
-        battery_ticks_to_poll = (battery_polls_done < 3) ? 20 : 100;
-        if (battery_polls_done < 255) battery_polls_done++;
+        battery_ticks_to_poll = 40;                 // every 2 s; battery.c moves the shown value one point at a time
     }
     battery_ticks_to_poll--;
 

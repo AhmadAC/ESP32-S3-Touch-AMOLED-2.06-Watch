@@ -1,6 +1,9 @@
 // File: Smartwatch_OS/main/battery.c
 #include "battery.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -44,7 +47,10 @@ static void axp_ensure_rail(const char *name, uint8_t vreg, uint8_t vmask, uint8
     }
 }
 
+static SemaphoreHandle_t s_mx = NULL;     // serialises battery_poll() between the UI timer, the charging arc and the phone link
+
 bool axp2101_init_pmu(i2c_master_bus_handle_t bus) {
+    if (!s_mx) s_mx = xSemaphoreCreateMutex();
     if (axp_handle != NULL) return true;
 
     i2c_device_config_t dev_cfg = {
@@ -283,7 +289,50 @@ static float read_voltage_median(void) {
     return s[2];
 }
 
-bool battery_poll(battery_tracker_t *tracker, battery_status_t *out) {
+// ---------------------------------------------------------------------------
+// ONE battery percentage for the whole watch.
+//
+// Before, the top-right icon, the charging arc and the phone status each computed their own number (voltage
+// curve, raw fuel gauge, raw fuel gauge), and the icon switched between "gauge" and "voltage" whenever the two
+// drifted 25 points apart or the charger changed state, so the number jumped when the cable was plugged in or
+// out. Now:
+//   1. The voltage is corrected for the voltage the charger adds on top of the battery (constant-current phase)
+//      BEFORE it is filtered, so plugging / unplugging does not step the estimate.
+//   2. The AXP2101 fuel gauge is only believed after it agreed with the voltage for a few polls in a row
+//      (hysteresis, so it cannot flip back and forth); an uncalibrated gauge is simply ignored.
+//   3. The number that is shown follows the estimate by at most one point per few seconds, and only in the
+//      direction that makes sense: charging never lowers it, running on battery does not raise it again
+//      (a sagging / recovering load must not make it wobble). The constant-voltage phase, where voltage tells
+//      nothing, creeps up slowly until the charger reports "done" (then 100).
+// ---------------------------------------------------------------------------
+#define STEP_NORMAL_US      (10LL * 1000000LL)   // 1 point per 10 s
+#define STEP_FAST_US        ( 3LL * 1000000LL)   // 1 point per 3 s while the shown value is far off
+#define STEP_CV_US          (90LL * 1000000LL)   // 1 point per 90 s in the charger's constant-voltage phase
+#define FAR_OFF_POINTS      15
+#define RECOVER_POINTS      10                   // on battery: an under-read this big is repaired at the normal pace
+#define RECOVER_SMALL       3                    // on battery: an under-read this big is repaired very slowly (after a load sag)
+#define STEP_RECOVER_US     (60LL * 1000000LL)   // 1 point per 60 s
+#define CHG_IR_CC_V         0.08f                // volts the charger adds at the 400 mA constant-current phase
+#define CHG_IR_PRE_V        0.02f                // ... in trickle / pre-charge (50 mA)
+#define GAUGE_TRUST_DIFF    8                    // gauge within this many points of the voltage estimate ...
+#define GAUGE_TRUST_POLLS   3                    // ... this many polls in a row -> trusted
+#define GAUGE_DISTRUST_DIFF 20                   // trusted gauge further off than this -> ignored again
+#define SHOWN_STALE_US      (8LL * 1000000LL)
+
+static struct {
+    bool    have;            // `shown` holds a value
+    int     shown;           // what every screen displays
+    int64_t last_step_us;    // when `shown` last moved
+    bool    veff_init;
+    float   veff;            // filtered, charger-corrected voltage
+    float   vraw;            // filtered raw voltage (for the log / out->voltage)
+    int     gauge_good;      // consecutive polls with gauge ~ voltage
+    bool    gauge_trusted;
+} s_bs;
+static volatile int     s_pub_pct = -1;
+static volatile int64_t s_pub_us  = 0;
+
+static bool battery_poll_locked(battery_tracker_t *tracker, battery_status_t *out) {
     memset(out, 0, sizeof(*out));
     out->percent = -1;
 
@@ -293,13 +342,19 @@ bool battery_poll(battery_tracker_t *tracker, battery_status_t *out) {
         return false;                       // caller keeps showing the last good value
     }
 
+    const int64_t now = esp_timer_get_time();
+    const int phase = st2 & 0x07;           // 0 trickle, 1 pre-charge, 2 constant current, 3 constant voltage, 4 done, 5 not charging
     out->present     = (st1 & 0x08) != 0;
     out->vbus_good   = (st1 & 0x20) != 0;
     out->charging    = out->vbus_good && (((st2 >> 5) & 0x07) == 0x01);
-    out->charge_done = out->vbus_good && ((st2 & 0x07) == 0x04);
+    out->charge_done = out->vbus_good && phase == 4;
+    const bool cv    = out->vbus_good && phase == 3;
 
     if (!out->present) {
-        tracker->is_initialized = false;    // re-seed filter when a battery returns
+        memset(&s_bs, 0, sizeof(s_bs));     // re-seed everything when a battery returns
+        if (tracker) tracker->is_initialized = false;
+        s_pub_pct = -1;
+        s_pub_us = now;
         return true;                        // valid answer: "no battery"
     }
 
@@ -309,42 +364,105 @@ bool battery_poll(battery_tracker_t *tracker, battery_status_t *out) {
         return false;
     }
 
-    // Smooth voltage with an EMA, but re-seed on big steps (USB plugged/unplugged).
-    if (!tracker->is_initialized || fabsf(raw_v - tracker->filtered_voltage) > 0.15f) {
-        tracker->filtered_voltage = raw_v;
-        tracker->is_initialized = true;
+    // 1) charger-corrected voltage, then smoothing (re-seed only on a really big step)
+    float comp = 0.0f;
+    if (out->charging && !out->charge_done) {
+        if (phase == 2)                    comp = CHG_IR_CC_V;
+        else if (phase == 0 || phase == 1) comp = CHG_IR_PRE_V;
+    }
+    float v_eff = raw_v - comp;
+    float alpha = (tracker && tracker->alpha > 0.0f && tracker->alpha <= 1.0f) ? tracker->alpha : 0.05f;
+    if (!s_bs.veff_init || fabsf(v_eff - s_bs.veff) > 0.15f) {
+        s_bs.veff = v_eff;
+        s_bs.vraw = raw_v;
+        s_bs.veff_init = true;
     } else {
-        tracker->filtered_voltage = tracker->alpha * raw_v +
-                                    (1.0f - tracker->alpha) * tracker->filtered_voltage;
+        s_bs.veff = alpha * v_eff + (1.0f - alpha) * s_bs.veff;
+        s_bs.vraw = alpha * raw_v + (1.0f - alpha) * s_bs.vraw;
     }
-    out->voltage = tracker->filtered_voltage;
+    out->voltage = s_bs.vraw;
+    if (tracker) { tracker->filtered_voltage = s_bs.vraw; tracker->is_initialized = true; }
 
-    // Voltage-based estimate. While charging the terminal voltage reads high
-    // (charge current x internal resistance), so take a little off.
-    float v_curve = tracker->filtered_voltage;
-    if (out->charging) v_curve -= 0.05f;
-    int soc_volt  = battery_voltage_to_percent(v_curve);
+    // 2) gauge with hysteresis
+    int soc_volt  = battery_voltage_to_percent(s_bs.veff);
     int soc_gauge = axp2101_get_gauge_percentage();
-
-    // Trust the AXP2101 coulomb-counter gauge when it agrees with the voltage
-    // estimate; if it is wildly off (uncalibrated / just reset / stuck) fall
-    // back to the voltage curve.
-    int pct = soc_volt;
-    bool used_gauge = false;
-    if (soc_gauge >= 0 && abs(soc_gauge - soc_volt) <= 25) {
-        pct = soc_gauge;
-        used_gauge = true;
+    if (soc_gauge >= 0) {
+        int d = abs(soc_gauge - soc_volt);
+        if (d <= GAUGE_TRUST_DIFF) {
+            if (s_bs.gauge_good < GAUGE_TRUST_POLLS) s_bs.gauge_good++;
+            if (s_bs.gauge_good >= GAUGE_TRUST_POLLS) s_bs.gauge_trusted = true;
+        } else if (d > GAUGE_DISTRUST_DIFF) {
+            s_bs.gauge_good = 0;
+            s_bs.gauge_trusted = false;
+        }
     }
-    if (out->charge_done) pct = 100;        // charger finished: battery is full
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    out->percent = pct;
+    const bool use_gauge = s_bs.gauge_trusted && soc_gauge >= 0;
+    const int est = use_gauge ? soc_gauge : soc_volt;
 
-    ESP_LOGI(TAG, "V: %.3f (raw %.3f) | gauge: %d%% | curve: %d%% | shown: %d%% (%s) | VBUS: %s | chg: %s%s",
-             out->voltage, raw_v, soc_gauge, soc_volt, pct, used_gauge ? "gauge" : "voltage",
-             out->vbus_good ? "yes" : "no", out->charging ? "yes" : "no",
-             out->charge_done ? " (done)" : "");
+    // 3) target and slow, one-directional movement of the shown value
+    const bool pushing = out->charging || cv;                     // the charger is actively filling the cell
+    int target = est;
+    if (out->charge_done)      target = 100;
+    else if (pushing && target > 99) target = 99;
+    if (cv && !use_gauge)      target = 99;                       // voltage is flat at 4.2 V here: creep towards "almost full"
+    if (target < 0) target = 0;
+    if (target > 100) target = 100;
+
+    if (!s_bs.have) {
+        int seed = target;
+        if (cv && !use_gauge) seed = 90;                          // constant-voltage phase starts at roughly 85-90 %
+        s_bs.shown = seed;
+        s_bs.have = true;
+        s_bs.last_step_us = now;
+    } else if (out->charge_done) {
+        s_bs.shown = 100;                                         // the charger says full
+    } else {
+        int diff = target - s_bs.shown;
+        if (diff != 0) {
+            bool allowed;
+            if (pushing)                allowed = diff > 0;                              // charging never lowers it
+            else if (!out->vbus_good)   allowed = diff < 0 || diff >= RECOVER_SMALL;     // on battery: down (or repair an under-read)
+            else                        allowed = abs(diff) > FAR_OFF_POINTS;            // plugged in, charger idle / settling: hold
+            if (allowed) {
+                int64_t iv = (abs(diff) > FAR_OFF_POINTS) ? STEP_FAST_US
+                           : (cv && !use_gauge)           ? STEP_CV_US
+                           : (!out->vbus_good && diff > 0 && diff < RECOVER_POINTS) ? STEP_RECOVER_US
+                                                          : STEP_NORMAL_US;
+                if (now - s_bs.last_step_us >= iv) {
+                    s_bs.shown += (diff > 0) ? 1 : -1;
+                    s_bs.last_step_us = now;
+                }
+            }
+        }
+    }
+    out->percent = s_bs.shown;
+    s_pub_pct = s_bs.shown;
+    s_pub_us = now;
+
+    ESP_LOGI(TAG, "V: %.3f (eff %.3f) | gauge: %d%%%s | curve: %d%% | target: %d%% | shown: %d%% | VBUS: %s | phase: %d%s",
+             s_bs.vraw, s_bs.veff, soc_gauge, use_gauge ? " (trusted)" : " (ignored)", soc_volt, target, s_bs.shown,
+             out->vbus_good ? "yes" : "no", phase, out->charging ? " chg" : "");
     return true;
+}
+
+bool battery_poll(battery_tracker_t *tracker, battery_status_t *out) {
+    if (s_mx && xSemaphoreTake(s_mx, pdMS_TO_TICKS(300)) != pdTRUE) {
+        memset(out, 0, sizeof(*out));
+        out->percent = -1;
+        return false;
+    }
+    bool ok = battery_poll_locked(tracker, out);
+    if (s_mx) xSemaphoreGive(s_mx);
+    return ok;
+}
+
+int battery_percent_shown(void) {
+    int64_t now = esp_timer_get_time();
+    if (s_pub_us == 0 || now - s_pub_us > SHOWN_STALE_US) {
+        battery_status_t tmp;
+        battery_poll(NULL, &tmp);
+    }
+    return s_pub_pct;
 }
 
 // Legacy wrapper kept for API compatibility.
