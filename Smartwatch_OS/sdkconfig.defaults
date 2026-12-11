@@ -95,3 +95,14 @@ CONFIG_ESP_WIFI_RX_BA_WIN=16
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144
 CONFIG_BT_NIMBLE_GATT_MAX_PROCS=8
 CONFIG_BT_NIMBLE_MAX_BONDS=5
+
+# --- Speed (video playback, LVGL, JPEG decoding) --------------------------------------------------
+# ESP-IDF defaults are 160 MHz and -Og (debug optimisation). Both hurt every pixel loop in the project,
+# LVGL's blending included. Delete the old sdkconfig (or `idf.py fullclean`) once so these are picked up.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# 64-byte cache lines: faster bursts to/from the PSRAM frame buffers, costs no RAM
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# Optional, each costs internal RAM (+32 KB / +16 KB). Enable only if "HEAP internal free" stays healthy:
+#CONFIG_ESP32S3_DATA_CACHE_64KB=y
+#CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
