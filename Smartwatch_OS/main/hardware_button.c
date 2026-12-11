@@ -15,6 +15,7 @@
 #include "display_brightness.h"
 #include "beeper.h"
 #include "apps_hub.h"
+#include "usb_drive.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -44,7 +45,7 @@ static bool deep_idle_ok(void) {
     return !mp3_player_is_playing() && !file_explorer_media_active() &&
            !is_camera_connected() && !camera_is_recording() &&
            get_reboot_timer() < 0 && wifi_app_link_state() != WIFI_LINK_AP &&
-           !apps_busy();
+           !apps_busy() && !usb_drive_active();   // USB drive needs the full clock and a live screen
 }
 
 typedef enum { GEST_NONE = 0, GEST_CLICK, GEST_DOUBLE, GEST_TRIPLE } gesture_t;
@@ -156,7 +157,10 @@ static void button_task(void *pvParameters) {
                 }
             } else {
                 if (!boot_swallow && !boot_long_done && (now - boot_down_ms) >= MIN_PRESS_MS) {
-                    if (image_viewer_is_open()) {
+                    if (usb_drive_active()) {
+                        ESP_LOGI(TAG, "BOOT: click -> USB drive off");
+                        usb_drive_request_toggle();
+                    } else if (image_viewer_is_open()) {
                         acc_add(&boot_pic_acc, now);
                     } else if (ui_is_camera_active()) {
                         acc_add(&boot_cam_acc, now);
@@ -166,6 +170,11 @@ static void button_task(void *pvParameters) {
                     } else if (app_dog_is_open()) {
                         ESP_LOGI(TAG, "BOOT: click -> Dog app: switch drive / gesture screen");
                         app_dog_boot_click();
+#if USB_DRIVE_BOOT_CLICK
+                    } else if (boot_clicks == 0 && axp2101_is_vbus_good() && ui_is_home_or_clock()) {
+                        ESP_LOGI(TAG, "BOOT: click with USB power on the home screen -> USB drive on");
+                        usb_drive_request_toggle();
+#endif
                     } else if (boot_clicks == 0) {
                         vol_before = volume_get();
                         if (volume_is_muted()) volume_set(vol_before);
@@ -342,5 +351,6 @@ void init_hardware_button(void) {
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&io_conf);
+    usb_drive_init();
     xTaskCreate(button_task, "button_task", 4608, NULL, 5, NULL);
 }

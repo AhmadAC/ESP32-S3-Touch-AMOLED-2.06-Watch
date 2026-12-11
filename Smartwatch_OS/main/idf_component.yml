@@ -4,3 +4,4 @@ dependencies:
   waveshare/esp32_s3_touch_amoled_2_06: "*"
   chmorgan/esp-libhelix-mp3: "^1.0.0"
   espressif/esp_codec_dev: "*"          # ES7210 microphone ADC (Recorder app)
+  espressif/esp_tinyusb: "~1.7.0"        # USB mass storage: SD card as a flash drive (usb_drive.c). Pinned to 1.x: 2.x has a different API

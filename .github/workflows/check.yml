@@ -93,6 +93,8 @@ jobs:
           CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
           CONFIG_PM_ENABLE=y
           CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+          CONFIG_TINYUSB_MSC_ENABLED=y
+          CONFIG_TINYUSB_MSC_BUFSIZE=4096
           EOF
 
           # Always regenerate sdkconfig from sdkconfig.defaults (a committed or cached sdkconfig
@@ -133,6 +135,7 @@ jobs:
                       CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=n CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y \
                       CONFIG_FREERTOS_USE_TRACE_FACILITY=y \
                       CONFIG_PM_ENABLE=y CONFIG_FREERTOS_USE_TICKLESS_IDLE=y \
+                      CONFIG_TINYUSB_MSC_ENABLED=y CONFIG_TINYUSB_MSC_BUFSIZE=4096 \
                       CONFIG_LV_USE_LOG=y CONFIG_LV_LOG_LEVEL_WARN=y CONFIG_LV_LOG_PRINTF=y \
                       CONFIG_LV_USE_TJPGD=n CONFIG_LV_USE_TINY_TTF=y CONFIG_LV_USE_SNAPSHOT=y "$@"
             idf.py reconfigure 2>&1 | tee -a "$LOG" || fail_with_summary "idf.py reconfigure"
@@ -145,6 +148,7 @@ jobs:
             grep -E "^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME" sdkconfig || { echo "cfg MISSING  partition filename"; FATAL=1; }
             if grep -q "^CONFIG_BT_NIMBLE_GAP_SERVICE=y" sdkconfig; then GAP_OK=1; else GAP_OK=0; fi
             echo "cfg GAP_SERVICE ok=$GAP_OK"
+            grep -E "^CONFIG_TINYUSB_(MSC_ENABLED|MSC_BUFSIZE)" sdkconfig || echo "::warning::TinyUSB MSC options not in sdkconfig - USB drive will not build"
             grep -E "^(# )?CONFIG_(BT_NIMBLE_(GAP_SERVICE|ROLE_PERIPHERAL)|PARTITION_TABLE_|ESPTOOLPY_FLASHSIZE_|LV_FONT_MONTSERRAT_(20|32))" sdkconfig || true
           }
           dump_cfg_diag() {

@@ -30,6 +30,7 @@ idf_component_register(SRCS "main.c"
                             "phone_link_sd.c"
                             "file_explorer.c"
                             "sd_card.c"
+                            "usb_drive.c"
                             "img_core.c"
                             "img_jpeg.c"
                             "image_viewer.c"
@@ -43,7 +44,7 @@ idf_component_register(SRCS "main.c"
                             "qmi8658.c"
                             "../fonts/arial_160.c"
                     INCLUDE_DIRS "."
-                    REQUIRES esp_wifi esp_netif esp_event nvs_flash esp_lvgl_port esp_timer esp_http_server esp_pm wpa_supplicant fatfs driver bt json)
+                    REQUIRES esp_wifi esp_netif esp_event nvs_flash esp_lvgl_port esp_timer esp_http_server esp_pm wpa_supplicant fatfs driver bt json esp_tinyusb)
 
 # -O2 (see sdkconfig.defaults) enables compiler checks that -Og skipped. These stay warnings instead of failing the build.
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=format-truncation -Wno-error=stringop-truncation

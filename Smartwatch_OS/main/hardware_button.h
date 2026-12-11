@@ -15,6 +15,8 @@
 //     (picture viewer open: 1 click -> previous picture, 2 quick clicks -> next picture)
 //     (video player open: 1 click -> play / pause, volume is not changed)
 //     (Dog app open: 1 click -> switch between the drive screen and the gesture screen, volume is not changed)
+//     (USB cable attached, clock / home screen: 1 click -> SD card shows up as a USB drive on the computer,
+//      volume is not changed; while the drive is on, 1 click -> back to the watch. See usb_drive.h)
 //     hold 0.8 s -> mute / un-mute
 //     display off: wakes the display
 #ifndef HARDWARE_BUTTON_H

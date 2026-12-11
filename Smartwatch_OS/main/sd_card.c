@@ -7,6 +7,11 @@
 #include "driver/spi_common.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
+#include "ff.h"
+#include "tinyusb.h"
+#include "tusb_msc_storage.h"
 
 static const char *TAG = "SD_CARD";
 
@@ -30,6 +35,17 @@ static const char *TAG = "SD_CARD";
 #endif
 
 static sdmmc_card_t *s_card = NULL;
+
+// USB mass storage (esp_tinyusb). Speed notes: the card runs SDMMC 1-bit at 40 MHz (about 5 MB/s raw) while the S3's
+// USB is Full Speed (12 Mbit/s, about 1 MB/s in practice), so USB is the limit. CONFIG_TINYUSB_MSC_BUFSIZE=4096
+// (sdkconfig.defaults) lets every USB transfer move 8 sectors with one SD command instead of one.
+// The USB_DRIVE_UNINSTALL_ON_EXIT option below is off on purpose: esp_tinyusb 1.7 cannot reliably be removed again.
+#ifndef USB_DRIVE_UNINSTALL_ON_EXIT
+#define USB_DRIVE_UNINSTALL_ON_EXIT 0
+#endif
+static bool s_usb_active = false;     // the PC owns the card right now
+static bool s_usb_adopted = false;    // the card has been handed to esp_tinyusb's storage layer (done once)
+static bool s_usb_driver = false;     // the TinyUSB device stack is running
 
 static bool mount_spi(esp_vfs_fat_sdmmc_mount_config_t *mount_config) {
     ESP_LOGI(TAG, "Trying SPI mode (MOSI %d, MISO %d, SCK %d, CS %d)",
@@ -93,6 +109,7 @@ static bool mount_sdmmc_1bit(esp_vfs_fat_sdmmc_mount_config_t *mount_config, int
 }
 
 bool sd_card_mount(void) {
+    if (s_usb_active) return false;          // the PC has the card
     if (s_card != NULL) return true;
 
     esp_vfs_fat_sdmmc_mount_config_t mount_config = {
@@ -120,5 +137,108 @@ bool sd_card_mount(void) {
 }
 
 bool sd_card_is_mounted(void) {
-    return s_card != NULL;
+    return s_card != NULL && !s_usb_active;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// USB mass-storage hand-over
+// ---------------------------------------------------------------------------------------------------------------
+
+// One-time: move ownership of the (already initialised) card from this file's own FatFs mount to esp_tinyusb's
+// storage layer. From then on the two sides only toggle tinyusb_msc_storage_mount() / _unmount():
+//   mounted   = the watch uses /sdcard (the USB host sees "no medium")
+//   unmounted = the USB host uses the card
+// The card / SDMMC host stay initialised the whole time, only the FatFs registration moves.
+static bool usb_adopt_card(void) {
+    if (s_usb_adopted) return true;
+    if (s_card == NULL) return false;
+
+    // 1. Give the storage layer the card. This does not touch the filesystem yet, so a failure changes nothing.
+    tinyusb_msc_sdmmc_config_t cfg = {
+        .card = s_card,
+        .mount_config = {
+            .format_if_mount_failed = false,
+            .max_files = 5,
+            .allocation_unit_size = 16 * 1024,
+        },
+    };
+    esp_err_t err = tinyusb_msc_storage_init_sdmmc(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tinyusb_msc_storage_init_sdmmc failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    // 2. Detach our own FatFs mount, the same steps esp_vfs_fat_sdcard_unmount() does, minus the host de-init
+    //    and the free() of the card.
+    BYTE pdrv = ff_diskio_get_pdrv_card(s_card);
+    if (pdrv == 0xFF) {
+        ESP_LOGE(TAG, "card has no FatFs drive number");
+        tinyusb_msc_storage_deinit();
+        return false;
+    }
+    char drv[3] = { (char)('0' + pdrv), ':', 0 };
+    f_mount(NULL, drv, 0);
+    ff_diskio_unregister(pdrv);
+    esp_vfs_fat_unregister_path(SD_MOUNT_POINT);
+
+    // 3. Mount it again, now through the storage layer, so both sides agree on who has the card.
+    err = tinyusb_msc_storage_mount(SD_MOUNT_POINT);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "re-mount through the storage layer failed: %s (reboot the watch to get /sdcard back)",
+                 esp_err_to_name(err));
+        return false;
+    }
+    s_usb_adopted = true;
+    return true;
+}
+
+bool sd_card_usb_active(void) { return s_usb_active; }
+
+bool sd_card_usb_acquire(void) {
+    if (s_usb_active) return true;
+    if (!sd_card_mount()) return false;                    // also mounts the card if nobody has yet
+    if (!usb_adopt_card()) return false;
+
+    // watch -> PC. After this /sdcard is gone for the watch.
+    esp_err_t err = tinyusb_msc_storage_unmount();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tinyusb_msc_storage_unmount failed: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    if (!s_usb_driver) {
+        tinyusb_config_t tusb_cfg = {0};                   // default descriptors (Kconfig strings), internal PHY
+        err = tinyusb_driver_install(&tusb_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(err));
+            tinyusb_msc_storage_mount(SD_MOUNT_POINT);     // give the card back to the watch
+            return false;
+        }
+        s_usb_driver = true;
+    }
+
+    s_usb_active = true;
+    ESP_LOGI(TAG, "SD card handed to the USB host");
+    return true;
+}
+
+bool sd_card_usb_release(void) {
+    if (!s_usb_active) return true;
+
+    // PC -> watch. The host now sees "medium not present" and the watch has /sdcard again.
+    esp_err_t err = tinyusb_msc_storage_mount(SD_MOUNT_POINT);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tinyusb_msc_storage_mount failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    s_usb_active = false;
+
+#if USB_DRIVE_UNINSTALL_ON_EXIT
+    // Optional: also remove the USB device so the PC drops it completely. Only if the installed esp_tinyusb
+    // implements it (the weak reference is NULL when the library does not provide the function).
+    extern esp_err_t tinyusb_driver_uninstall(void) __attribute__((weak));
+    if (s_usb_driver && tinyusb_driver_uninstall && tinyusb_driver_uninstall() == ESP_OK) s_usb_driver = false;
+#endif
+    ESP_LOGI(TAG, "SD card back on %s", SD_MOUNT_POINT);
+    return true;
 }

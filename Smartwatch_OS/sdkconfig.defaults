@@ -106,3 +106,10 @@ CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 # Optional, each costs internal RAM (+32 KB / +16 KB). Enable only if "HEAP internal free" stays healthy:
 #CONFIG_ESP32S3_DATA_CACHE_64KB=y
 #CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+
+# --- USB drive mode (SD card as USB mass storage, see main/usb_drive.h) --------------------------------------
+# MSC buffer: every USB transfer moves BUFSIZE bytes with ONE SD command. 512 (default) = one sector per command,
+# 4096 = 8 sectors: this is the main speed setting. (8192 works too and costs 4 KB more internal RAM.)
+CONFIG_TINYUSB_MSC_ENABLED=y
+CONFIG_TINYUSB_MSC_BUFSIZE=4096
+CONFIG_TINYUSB_CDC_ENABLED=n
