@@ -69,7 +69,7 @@ static void overlay_show(const char *title, lv_color_t col, const char *sub, con
     if (!s_root) {
         s_root = lv_obj_create(lv_layer_sys());
         lv_obj_remove_style_all(s_root);
-        lv_obj_set_size(s_root, LCD_H_RES, LCD_V_RES);
+        lv_obj_set_size(s_root, BSP_LCD_H_RES, BSP_LCD_V_RES);
         lv_obj_set_style_bg_color(s_root, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_root, LV_OPA_COVER, 0);
         lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
@@ -94,12 +94,6 @@ static void overlay_show(const char *title, lv_color_t col, const char *sub, con
         lv_timer_set_repeat_count(s_msg_timer, 1);
     }
     lv_display_trigger_activity(lv_display_get_default());
-    bsp_display_unlock();
-}
-
-static void overlay_hide(void) {
-    if (!bsp_display_lock(1000)) return;
-    overlay_delete_locked();
     bsp_display_unlock();
 }
 
