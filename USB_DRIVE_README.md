@@ -24,3 +24,14 @@ Notes
 - After the first use the USB device stays enumerated until the next reset (it shows "no medium", Windows hides empty
   drives by default). Reset the watch before re-flashing over USB, or hold BOOT while resetting to enter download mode.
 - Always eject on the PC before giving the card back; the PC caches writes.
+
+## Update: USB drive mode now runs after a restart (fixes ESP_ERR_NO_MEM)
+
+Symptom: `tinyusb_msc_storage_init_sdmmc ... Failed to allocate memory for storage handle` / `ESP_ERR_NO_MEM`.
+Cause: esp_tinyusb allocates its storage handle (it contains the 4096-byte MSC buffer) from DMA-capable internal RAM,
+and later the TinyUSB task needs a 4 KB stack. The running watch (Wi-Fi + BLE + LVGL + SD + audio) has about 13 KB of
+internal RAM left and no free DMA block bigger than ~2.3 KB.
+Fix: a BOOT click now restarts the watch into a minimal USB drive mode (display + SD card + USB only), so the heap is
+unfragmented. BOOT click / tap / pulling the cable restarts back into the normal watch.
+Changed files: `main/usb_drive.c`, `main/usb_drive.h`, `main/main.c`. `sd_card.c` is unchanged.
+The serial console (same USB port) is gone while the drive is on; the status is shown on the screen.

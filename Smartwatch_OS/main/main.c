@@ -18,6 +18,7 @@
 #include "verbose_log.h"
 #include "phone_link.h"
 #include "display_brightness.h"
+#include "usb_drive.h"
 
 static const char *TAG = "SmartwatchOS";
 
@@ -33,6 +34,14 @@ void app_main(void) {
       ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+
+    // 1b. USB drive mode. A BOOT click on the home screen restarts the watch with a flag set (see usb_drive.h): this
+    //     run then brings up ONLY the display, the SD card and USB mass storage, while the internal heap is still in
+    //     one piece, and never returns. Everything below (Wi-Fi, BLE, UI, apps) is skipped on purpose.
+    if (usb_drive_boot_requested()) {
+        vlog_trace(TAG, "USB drive mode requested: skipping the normal start-up");
+        usb_drive_boot_mode_run();   // ends with esp_restart()
+    }
 
     // 2. Init Time (Fallback to PDT)
     time_t now;
