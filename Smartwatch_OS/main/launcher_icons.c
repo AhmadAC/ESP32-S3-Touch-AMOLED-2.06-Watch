@@ -5,6 +5,7 @@
 #include "launcher_icons.h"
 #include "apps_hub.h"     // apps_open_notify / apps_open_dog (the Notify and Dog icons are wired here, so the call signature stays unchanged)
 #include "dog_icon.h"     // cobot.svg rendered as an image
+#include "servo_icon.h"   // SG90 servo artwork (tools/servo_icon.svg)
 #include <stddef.h>
 
 #define ICON_SIZE    130
@@ -119,12 +120,11 @@ static void glyph_car(lv_obj_t * t, lv_color_t tile_col) {
 }
 
 static void glyph_servo(lv_obj_t * t, lv_color_t tile_col) {
-    lv_color_t w = lv_color_white();
-    shape(t, 92, 8, 3, w, -6, 6);                           // mounting tabs
-    shape(t, 66, 42, 8, w, -8, 16);                         // servo body
-    shape(t, 34, 34, LV_RADIUS_CIRCLE, w, 22, -10);         // output gear
-    shape(t, 12, 12, LV_RADIUS_CIRCLE, tile_col, 22, -10);  // hub
-    shape(t, 8, 8, LV_RADIUS_CIRCLE, tile_col, -30, 16);    // screw
+    (void)tile_col;
+    lv_obj_t * img = lv_image_create(t);
+    lv_image_set_src(img, &servo_icon);
+    lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);   // taps go to the tile
+    lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
 }
 
 static void glyph_notify(lv_obj_t * t, lv_color_t tile_col) {
@@ -197,7 +197,7 @@ void launcher_icons_create(lv_obj_t * parent,
     make_app(page, COL_LEFT,  ROW_3,      lv_color_hex(0x8E24AA), "Recorder", glyph_recorder, on_recorder);
     make_app(page, COL_RIGHT, ROW_3,      lv_color_hex(0x00897B), "Hand",     glyph_hand,     on_hand);
     make_app(page, COL_LEFT,  ROW_4,      lv_color_hex(0x3949AB), "Car",      glyph_car,      on_car);
-    make_app(page, COL_RIGHT, ROW_4,      lv_color_hex(0x00ACC1), "Servo",    glyph_servo,    on_servo);
+    make_app(page, COL_RIGHT, ROW_4,      lv_color_hex(0x1E293B), "Servo",    glyph_servo,    on_servo);
     make_app(page, COL_LEFT,  ROW_5,      lv_color_hex(0xFB8C00), "Notify",   glyph_notify,   apps_open_notify);
     make_app(page, COL_RIGHT, ROW_5,      lv_color_hex(0x1E293B), "Dog",      glyph_dog,      apps_open_dog);
 

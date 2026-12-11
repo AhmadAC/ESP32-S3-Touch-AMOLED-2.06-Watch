@@ -5,6 +5,13 @@
 #include "esp_now.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#if __has_include("esp_coexist.h")
+#include "esp_coexist.h"
+#define RL_HAVE_COEX 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +24,30 @@ static volatile bool s_tx_ok = false;
 static uint8_t s_peer[6];
 static uint8_t s_default_peer[6];
 static volatile robot_link_rx_cb_t s_rx_cb = NULL;
+static volatile uint8_t s_cur_channel = 1;          // the channel the app last asked for (servo / dog hop through them)
+static esp_timer_handle_t s_guard_timer = NULL;
+
+// Radio guard. While a robot app is open the Wi-Fi radio must sit on one channel with power save off, and it
+// has to win the air time against Bluetooth: the iPhone (ANCS) link keeps a BLE connection alive all the time,
+// and with the default "balanced" coexistence ESP-NOW broadcasts / replies get lost, so the Servo / Car apps
+// searched forever. This (1) tells the coexistence arbiter to prefer Wi-Fi while a robot app is open and
+// (2) once a second puts back anything another module changed (power save mode, channel, Wi-Fi mode).
+static void guard_cb(void *arg) {
+    (void)arg;
+    if (!s_open) return;
+    wifi_mode_t m = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&m) != ESP_OK || m == WIFI_MODE_NULL) return;     // radio is being torn down
+    wifi_ps_type_t ps;
+    if (esp_wifi_get_ps(&ps) == ESP_OK && ps != WIFI_PS_NONE) {
+        ESP_LOGW(TAG, "power save was switched on (%d): turning it off again", (int)ps);
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+    uint8_t pri = 0; wifi_second_chan_t sec;
+    if (esp_wifi_get_channel(&pri, &sec) == ESP_OK && pri != s_cur_channel && s_cur_channel >= 1) {
+        ESP_LOGW(TAG, "radio left channel %d for %d: putting it back", s_cur_channel, pri);
+        esp_wifi_set_channel(s_cur_channel, WIFI_SECOND_CHAN_NONE);
+    }
+}
 
 static void cfg_defaults(robot_cfg_t *c) {
     memset(c, 0, sizeof(*c));
@@ -89,7 +120,9 @@ uint8_t robot_link_channel(void) {
 esp_err_t robot_link_set_channel(uint8_t channel) {
     if (!s_open) return ESP_ERR_INVALID_STATE;
     if (channel < 1 || channel > 13) return ESP_ERR_INVALID_ARG;
-    return esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+    esp_err_t e = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+    if (e == ESP_OK) s_cur_channel = channel;
+    return e;
 }
 
 esp_err_t robot_link_set_peer(const uint8_t mac[6]) {
@@ -116,8 +149,23 @@ esp_err_t robot_link_open(robot_kind_t kind) {
         ESP_LOGW(TAG, "hotspot is on: ESP-NOW needs the normal Wi-Fi mode");
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t e = wifi_app_radio_acquire(s_cfg.channel);
+    // The radio can be busy for a moment (a Wi-Fi scan / connect attempt that was already running): try a few times.
+    esp_err_t e = ESP_FAIL;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        e = wifi_app_radio_acquire(s_cfg.channel);
+        if (e == ESP_OK) break;
+        ESP_LOGW(TAG, "radio acquire failed (%s), attempt %d/3", esp_err_to_name(e), attempt);
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
     if (e != ESP_OK) return e;
+    s_cur_channel = s_cfg.channel;
+
+    // ESP-NOW needs the Wi-Fi station interface; make sure it is really in a mode that has one.
+    wifi_mode_t wm = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&wm) == ESP_OK && wm == WIFI_MODE_NULL) esp_wifi_set_mode(WIFI_MODE_STA);
+#ifdef RL_HAVE_COEX
+    esp_coex_preference_set(ESP_COEX_PREFER_WIFI);       // Wi-Fi (ESP-NOW) before Bluetooth while a robot app is open
+#endif
 
     e = esp_now_init();
     if (e != ESP_OK) {
@@ -150,6 +198,11 @@ esp_err_t robot_link_open(robot_kind_t kind) {
     }
     s_open = true;
     s_tx_ok = true;
+    if (!s_guard_timer) {
+        esp_timer_create_args_t a = { .callback = guard_cb, .name = "robot_guard" };
+        if (esp_timer_create(&a, &s_guard_timer) != ESP_OK) s_guard_timer = NULL;
+    }
+    if (s_guard_timer) esp_timer_start_periodic(s_guard_timer, 1000000);
     ESP_LOGI(TAG, "open: %s -> %02x:%02x:%02x:%02x:%02x:%02x on channel %d",
              kind_name, s_peer[0], s_peer[1], s_peer[2], s_peer[3], s_peer[4], s_peer[5],
              s_cfg.channel);
@@ -159,6 +212,10 @@ esp_err_t robot_link_open(robot_kind_t kind) {
 void robot_link_close(void) {
     if (!s_open) return;
     s_open = false;
+    if (s_guard_timer) esp_timer_stop(s_guard_timer);
+#ifdef RL_HAVE_COEX
+    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+#endif
     s_rx_cb = NULL;
     esp_now_unregister_recv_cb();
     esp_now_del_peer(s_peer);

@@ -100,3 +100,22 @@ Receiver sketches (Arduino ESP32) are in `robot_receivers/`. Edit the pins. Thei
 * **Recorder silent / noisy**: ES7210 I2C address (`ES7210_CODEC_DEFAULT_ADDR`, 0x40 on the Waveshare board) and gain.
 * **IMU**: found at I2C 0x6B or 0x6A. Axis directions depend on how the sensor sits in the watch: flip with `*_sign`.
 * After pulling these files delete `Smartwatch_OS/sdkconfig` once so new defaults apply, then rebuild.
+
+### Servo icon and the DC motor screen
+
+* The Servo tile now shows the SG90 artwork (`tools/servo_icon.svg`, rendered to `main/servo_icon.c` by `tools/gen_servo_icon.py`)
+  on a dark tile.
+* **MOTOR** button (next to EDIT) opens a second screen for a DC motor on the same receiver: **REV / STOP / FWD**, a speed
+  slider 0-100 %, speed buttons **- / 25 / 50 / 75 / 100 / +** (- and + change 5 %). **SERVO** goes back.
+* The watch sends a MOTOR packet (`type 4`, `angle` = speed, `flags` 1 = forward / 2 = reverse / 0 = stop) every 100 ms while
+  the screen is open. The motor is stopped when you press SERVO, close the app, or the link drops (and it never restarts by itself
+  after a reconnect). Buttons do nothing until the receiver is linked.
+* The receiver needs the small addition in `robot_receivers/servo_motor_patch.cpp` (two PWM pins for an H-bridge, a 600 ms fail-safe,
+  a 120 ms dead time when reversing). Without it the motor screen works on the watch but nothing moves.
+
+### Servo / Car did not auto-connect (fix in `robot_link.c`)
+
+While a robot app is open the radio is now protected: Wi-Fi gets priority over Bluetooth (the iPhone notification link keeps
+BLE busy), the radio acquire is retried up to 3 times, and a 1 s guard puts back power-save mode / channel / Wi-Fi mode if
+another module changes them. Check the log for `ROBOT_LINK` lines (`radio acquire failed`, `power save was switched on`,
+`radio left channel`): they show which of these was the cause on your watch.

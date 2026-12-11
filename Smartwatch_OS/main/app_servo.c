@@ -14,6 +14,10 @@
 //     never makes it jump. AXIS picks what moves it: ROLL, PITCH or YAW. ZERO makes the pose you hold right now
 //     the servo centre (90 deg). 1 degree of watch movement = 1 degree of servo, limited to 0..180.
 //     While GYRO is on, the slider and presets are locked (they just show the angle).
+//   * MOTOR opens a second screen that drives a DC motor through the same receiver: FWD / STOP / REV buttons,
+//     a speed slider (0..100 %) and speed buttons (- / 25 / 50 / 75 / 100 / +). The watch sends a MOTOR packet every
+//     100 ms while that screen is open, and the motor is stopped when you go back to the servo screen, close the app
+//     or lose the link. The receiver needs the small motor addition in robot_receivers/servo_motor_patch.cpp.
 // Packets: see servo_packet_t in robot_link.h (receiver: ESP32_Servotest/main/espnow_servo.cpp).
 #include "apps_hub.h"
 #include "robot_link.h"
@@ -62,6 +66,14 @@ static volatile uint8_t s_gyro_axis = 0;         // 0 roll, 1 pitch, 2 yaw
 static volatile int s_gyro_state = G_OFF;
 static volatile int s_gyro_delta = 0;            // degrees from the neutral pose, for the readout
 
+// DC motor screen (UI thread sets, tx task sends)
+static volatile uint8_t s_motor_dir = 0;         // 0 stop, 1 forward, 2 reverse
+static volatile uint8_t s_motor_speed = 50;      // 0..100 %
+static volatile bool s_motor_active = false;     // motor screen is open: keep sending MOTOR packets
+static volatile bool s_motor_dirty = false;
+static volatile bool s_motor_used = false;
+static volatile uint8_t s_motor_stop_left = 0;   // STOP packets still to send after leaving the motor screen
+
 static volatile int s_state = 0;                 // 0 searching, 1 linked
 static volatile uint8_t s_chan = 1;              // channel the radio is on
 static volatile uint8_t s_srv_angle = 0;         // reported by the receiver
@@ -85,6 +97,8 @@ static lv_obj_t *s_preset_btn[5];
 static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_axis_lbl;
 static bool s_ui_gyro_locked = false;            // what the widgets currently show
 static lv_obj_t *s_edit_panel = NULL, *s_edit_gpio_lbl = NULL;
+static lv_obj_t *s_motor_panel = NULL, *s_motor_speed_lbl, *s_motor_dir_lbl, *s_motor_slider;
+static lv_obj_t *s_motor_btn[3];                 // REV, STOP, FWD
 static uint8_t s_edit_gpio = SERVO_GPIO_DEFAULT;
 
 // ---------------------------------------------------------------- helpers
@@ -145,6 +159,14 @@ static void send_pkt(uint8_t type, uint8_t seq) {
     robot_link_send(&p, sizeof(p));
 }
 
+static void send_motor(uint8_t seq) {
+    uint8_t dir = s_motor_active ? s_motor_dir : 0;
+    servo_packet_t p = { .magic = { 'W', 'S' }, .type = SERVO_PKT_MOTOR, .seq = seq,
+                         .angle = dir ? s_motor_speed : 0, .gpio = 0,
+                         .flags = dir == 1 ? SERVO_MOTOR_FWD : (dir == 2 ? SERVO_MOTOR_REV : 0), .channel = 0 };
+    robot_link_send(&p, sizeof(p));
+}
+
 static float wrap180(float d) {
     while (d > 180.f) d -= 360.f;
     while (d < -180.f) d += 360.f;
@@ -165,7 +187,7 @@ static void servo_task(void *arg) {
     int64_t last_us = esp_timer_get_time();
     const robot_cfg_t *cfg = robot_cfg();
     uint8_t ch = robot_cfg()->channel;
-    int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time(), last_cmd = 0;
+    int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time(), last_cmd = 0, last_motor = 0;
     bool linked = false;
 
     s_chan = robot_link_channel();
@@ -201,6 +223,7 @@ static void servo_task(void *arg) {
         if (linked && now - last_rx > LINK_TIMEOUT_US) {
             ESP_LOGW(TAG, "link lost, searching again");
             linked = false;
+            s_motor_dir = 0;                            // never resume a running motor when the link comes back
             robot_link_set_peer(NULL);                  // back to broadcast (or the servo_mac from robot.cfg)
             last_hop = now;
         }
@@ -300,8 +323,26 @@ static void servo_task(void *arg) {
             send_pkt(SERVO_PKT_CMD, seq++);
             last_cmd = now;
         }
+
+        // 4) DC motor: keep-alive every 100 ms while its screen is open (the receiver stops the motor if it goes quiet)
+        if (linked) {
+            if (s_motor_active) {
+                if (s_motor_dirty || now - last_motor >= CMD_EVERY_US) {
+                    s_motor_dirty = false;
+                    send_motor(seq++);
+                    last_motor = now;
+                }
+            } else if (s_motor_stop_left > 0) {
+                s_motor_stop_left--;
+                send_motor(seq++);
+            }
+        }
         s_chan = robot_link_channel();
         vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (linked && s_motor_used) {                       // app closed: make sure the motor is stopped
+        s_motor_active = false;
+        for (int i = 0; i < 4; i++) { send_motor(seq++); vTaskDelay(pdMS_TO_TICKS(15)); }
     }
     if (imu_ready) qmi8658_deinit();
     s_gyro_state = G_OFF;
@@ -423,6 +464,122 @@ static void edit_cb(lv_event_t *e) {
     lv_obj_add_event_cb(b, edit_cancel_cb, LV_EVENT_CLICKED, NULL);
 }
 
+// ---------------------------------------------------------------- DC motor screen
+#define MOTOR_STEP 5
+
+static void motor_refresh(void) {
+    if (!s_motor_panel) return;
+    int dir = s_motor_dir, spd = s_motor_speed;
+    lv_label_set_text_fmt(s_motor_speed_lbl, "%d%%", spd);
+    if (s_state != 1) {
+        lv_label_set_text(s_motor_dir_lbl, "Waiting for the receiver...");
+        lv_obj_set_style_text_color(s_motor_dir_lbl, lv_color_hex(0x9AA5B8), 0);
+    } else if (dir == 1) {
+        lv_label_set_text(s_motor_dir_lbl, "FORWARD");
+        lv_obj_set_style_text_color(s_motor_dir_lbl, lv_color_hex(0x66BB6A), 0);
+    } else if (dir == 2) {
+        lv_label_set_text(s_motor_dir_lbl, "REVERSE");
+        lv_obj_set_style_text_color(s_motor_dir_lbl, lv_color_hex(0xFFA726), 0);
+    } else {
+        lv_label_set_text(s_motor_dir_lbl, "STOPPED");
+        lv_obj_set_style_text_color(s_motor_dir_lbl, lv_color_hex(0xEF5350), 0);
+    }
+    lv_obj_set_style_bg_color(s_motor_btn[0], dir == 2 ? lv_color_hex(0xEF6C00) : lv_color_hex(0x2A3342), 0);
+    lv_obj_set_style_bg_color(s_motor_btn[1], dir == 0 ? lv_color_hex(0xC62828) : lv_color_hex(0x2A3342), 0);
+    lv_obj_set_style_bg_color(s_motor_btn[2], dir == 1 ? lv_color_hex(0x2E7D32) : lv_color_hex(0x2A3342), 0);
+    if (!lv_obj_has_state(s_motor_slider, LV_STATE_PRESSED)) lv_slider_set_value(s_motor_slider, spd, LV_ANIM_OFF);
+}
+
+static void motor_set_speed(int v) {
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    s_motor_speed = (uint8_t)v;
+    s_motor_dirty = true;
+    motor_refresh();
+}
+
+static void motor_dir_cb(lv_event_t *e) {
+    int d = (int)(intptr_t)lv_event_get_user_data(e);
+    if (d != 0 && s_state != 1) return;                             // no receiver yet: nothing to drive
+    if (d != 0 && s_motor_speed == 0) s_motor_speed = 50;           // FWD / REV with the speed at 0 would look dead
+    if (d != 0) s_motor_used = true;
+    s_motor_dir = (uint8_t)d;
+    s_motor_dirty = true;
+    motor_refresh();
+}
+
+static void motor_slider_cb(lv_event_t *e) { motor_set_speed(lv_slider_get_value(lv_event_get_target(e))); }
+
+static void motor_speed_btn_cb(lv_event_t *e) {
+    int v = (int)(intptr_t)lv_event_get_user_data(e);               // 0..100 = preset, 1000 = minus, 1001 = plus
+    if (v == 1000) motor_set_speed((int)s_motor_speed - MOTOR_STEP);
+    else if (v == 1001) motor_set_speed((int)s_motor_speed + MOTOR_STEP);
+    else motor_set_speed(v);
+}
+
+static void motor_close(void) {
+    s_motor_dir = 0;                                                // always stop when leaving the screen
+    s_motor_active = false;
+    s_motor_stop_left = 6;                                          // a few STOP packets, in case one is lost
+    if (s_motor_panel) { lv_obj_delete(s_motor_panel); s_motor_panel = NULL; }
+}
+
+static void motor_back_cb(lv_event_t *e) { (void)e; motor_close(); }
+
+static void motor_open_cb(lv_event_t *e) {
+    (void)e;
+    if (s_motor_panel || s_edit_panel) return;
+    s_motor_dir = 0;
+    s_motor_stop_left = 0;
+    s_motor_dirty = true;
+    s_motor_active = true;                                          // starts the 100 ms MOTOR keep-alive (stopped)
+
+    lv_obj_t *root = lv_obj_get_parent(s_slider);
+    s_motor_panel = lv_obj_create(root);
+    lv_obj_remove_style_all(s_motor_panel);
+    lv_obj_set_pos(s_motor_panel, 0, 84);
+    lv_obj_set_size(s_motor_panel, 410, 418);
+    lv_obj_set_style_bg_color(s_motor_panel, lv_color_hex(0x0B0F19), 0);
+    lv_obj_set_style_bg_opa(s_motor_panel, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_motor_panel, LV_OBJ_FLAG_CLICKABLE);          // swallow touches: the servo screen is underneath
+    lv_obj_remove_flag(s_motor_panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    label(s_motor_panel, "DC motor", &lv_font_montserrat_20, lv_color_hex(0xFFA726), 15, 2, 380);
+    s_motor_speed_lbl = label(s_motor_panel, "", &lv_font_montserrat_48, lv_color_white(), 15, 30, 380);
+    s_motor_dir_lbl = label(s_motor_panel, "", &lv_font_montserrat_20, lv_color_white(), 15, 90, 380);
+
+    static const char *dn[3] = { "REV", "STOP", "FWD" };
+    for (int i = 0; i < 3; i++) {
+        s_motor_btn[i] = apps_button(s_motor_panel, 15 + i * 131, 126, 118, 76, lv_color_hex(0x2A3342), dn[i], &lv_font_montserrat_20);
+        lv_obj_add_event_cb(s_motor_btn[i], motor_dir_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(i == 0 ? 2 : (i == 1 ? 0 : 1)));
+    }
+
+    s_motor_slider = lv_slider_create(s_motor_panel);
+    lv_obj_set_pos(s_motor_slider, 40, 226);
+    lv_obj_set_size(s_motor_slider, 330, 30);
+    lv_slider_set_range(s_motor_slider, 0, 100);
+    lv_obj_set_style_bg_color(s_motor_slider, lv_color_hex(0x2A3342), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_motor_slider, lv_color_hex(0xFFA726), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_motor_slider, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(s_motor_slider, 10, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(s_motor_slider, 14);
+    lv_obj_add_event_cb(s_motor_slider, motor_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    static const char *sn[6] = { "-", "25", "50", "75", "100", "+" };
+    static const int sv[6] = { 1000, 25, 50, 75, 100, 1001 };
+    for (int i = 0; i < 6; i++) {
+        lv_obj_t *b = apps_button(s_motor_panel, 15 + i * 64, 266, 58, 52, lv_color_hex(0x2A3342), sn[i], &lv_font_montserrat_20);
+        lv_obj_add_event_cb(b, motor_speed_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)sv[i]);
+    }
+
+    label(s_motor_panel, "Needs the motor addition on the receiver.\nThe motor stops when you leave this screen.",
+          &lv_font_montserrat_14, lv_color_hex(0x9AA5B8), 15, 326, 380);
+
+    lv_obj_t *bb = apps_button(s_motor_panel, 95, 366, 220, 48, lv_color_hex(0x00838F), LV_SYMBOL_LEFT " SERVO", &lv_font_montserrat_20);
+    lv_obj_add_event_cb(bb, motor_back_cb, LV_EVENT_CLICKED, NULL);
+    motor_refresh();
+}
+
 static void ui_timer_cb(lv_timer_t *t) {
     (void)t;
     lv_obj_t *st = apps_status_label();
@@ -461,6 +618,8 @@ static void ui_timer_cb(lv_timer_t *t) {
         show_angle(s_srv_angle);
     }
 
+    motor_refresh();                                    // no-op unless the motor screen is open
+
     if (!s_link_ok) {
         lv_label_set_text(s_info_lbl, "ESP-NOW could not start.\nTurn the hotspot off and try again.");
     } else if (!linked) {
@@ -476,6 +635,8 @@ static void ui_timer_cb(lv_timer_t *t) {
 }
 
 static void on_close(void) {
+    s_motor_dir = 0;                                    // the tx task sends the final STOP packets when it ends
+    s_motor_active = false;
     s_gyro_on = false;
     s_run = false;
     for (int i = 0; i < 40 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
@@ -484,6 +645,7 @@ static void on_close(void) {
     if (s_timer) { lv_timer_delete(s_timer); s_timer = NULL; }
     s_gyro_state = G_OFF;
     s_edit_panel = NULL;                                // deleted together with the app root
+    s_motor_panel = NULL;
     s_edit_gpio_lbl = NULL;
 }
 
@@ -496,6 +658,8 @@ void apps_open_servo(lv_event_t *e) {
     s_angle = 90; s_angle_valid = false; s_dirty = false;
     s_state = 0; s_srv_seen = false; s_srv_flags = 0; s_srv_angle = 0; s_srv_gpio = 0;
     s_rx_new = false;
+    s_motor_dir = 0; s_motor_speed = 50; s_motor_active = false; s_motor_dirty = false; s_motor_used = false; s_motor_stop_left = 0;
+    s_motor_panel = NULL;
     s_gyro_on = false; s_gyro_zero_req = false; s_gyro_zero_from_button = false;
     s_gyro_state = G_OFF; s_gyro_delta = 0; s_ui_gyro_locked = false;
 
@@ -532,9 +696,11 @@ void apps_open_servo(lv_event_t *e) {
     // GPIO + EDIT
     char buf[16];
     snprintf(buf, sizeof(buf), "GPIO %d", s_gpio);
-    s_gpio_lbl = label(root, buf, &lv_font_montserrat_32, lv_color_white(), 25, 300, 190);
-    lv_obj_t *eb = apps_button(root, 225, 290, 160, 54, lv_color_hex(0x00838F), "EDIT", &lv_font_montserrat_20);
+    s_gpio_lbl = label(root, buf, &lv_font_montserrat_32, lv_color_white(), 5, 300, 150);
+    lv_obj_t *eb = apps_button(root, 160, 290, 100, 54, lv_color_hex(0x00838F), "EDIT", &lv_font_montserrat_20);
     lv_obj_add_event_cb(eb, edit_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *mb = apps_button(root, 270, 290, 125, 54, lv_color_hex(0xEF6C00), "MOTOR", &lv_font_montserrat_20);
+    lv_obj_add_event_cb(mb, motor_open_cb, LV_EVENT_CLICKED, NULL);
 
     // GYRO / AXIS / ZERO
     s_gyro_btn = apps_button(root, 15, 354, 140, 54, lv_color_hex(0x2A3342), "GYRO OFF", &lv_font_montserrat_20);

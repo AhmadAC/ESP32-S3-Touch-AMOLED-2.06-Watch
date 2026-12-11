@@ -49,6 +49,12 @@ typedef struct __attribute__((packed)) {
 #define SERVO_PKT_STATUS          3
 #define SERVO_CMD_ANGLE_VALID     0x01   // CMD flags: the angle field is a real target (user touched the UI)
 #define SERVO_STATUS_GPIO_REJECTED 0x01  // STATUS flags: the requested GPIO was refused (invalid / in use)
+// DC motor (Servo app, MOTOR screen). Same packet struct: type = SERVO_PKT_MOTOR, angle = speed 0..100,
+// flags = SERVO_MOTOR_FWD or SERVO_MOTOR_REV (neither = stop). Sent every 100 ms while the MOTOR screen is open, so the
+// receiver should stop the motor when no MOTOR packet arrives for ~600 ms (see robot_receivers/servo_motor_patch.cpp).
+#define SERVO_PKT_MOTOR           4
+#define SERVO_MOTOR_FWD           0x01
+#define SERVO_MOTOR_REV           0x02
 
 typedef struct __attribute__((packed)) {
     uint8_t magic[2];   // 'W','S'
