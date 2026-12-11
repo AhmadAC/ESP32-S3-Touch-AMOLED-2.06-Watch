@@ -89,8 +89,11 @@ bool pl_sd_rm_recursive(const char *path) {
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
             if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-            if (strlen(path) + 1 + strlen(e->d_name) < sizeof(child)) {
-                snprintf(child, sizeof(child), "%s/%s", path, e->d_name);
+            size_t pl = strlen(path), nl = strlen(e->d_name);
+            if (pl + 1 + nl < sizeof(child)) {                 // memcpy instead of snprintf: -O2 cannot prove the length check
+                memcpy(child, path, pl);
+                child[pl] = '/';
+                memcpy(child + pl + 1, e->d_name, nl + 1);
                 found = true;
             }
             break;

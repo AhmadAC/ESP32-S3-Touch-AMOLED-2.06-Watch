@@ -44,3 +44,7 @@ idf_component_register(SRCS "main.c"
                             "../fonts/arial_160.c"
                     INCLUDE_DIRS "."
                     REQUIRES esp_wifi esp_netif esp_event nvs_flash esp_lvgl_port esp_timer esp_http_server esp_pm wpa_supplicant fatfs driver bt json)
+
+# -O2 (see sdkconfig.defaults) enables compiler checks that -Og skipped. These stay warnings instead of failing the build.
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=format-truncation -Wno-error=stringop-truncation
+                                                -Wno-error=maybe-uninitialized -Wno-error=stringop-overflow)

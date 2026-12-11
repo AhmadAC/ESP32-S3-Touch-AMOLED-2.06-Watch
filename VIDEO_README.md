@@ -39,3 +39,18 @@ POWER or X = close, loop on/off, progress bar).
 
 **Code:** `video_player.c/.h` (`raw_task`, `video_player_supports()`), `file_explorer.c` and `file_browser.c` (use
 `video_player_supports()` instead of their own extension lists). `CMakeLists.txt` is unchanged.
+
+## Speed notes (what limits playback, how to see it)
+
+The player prints one line every ~2 s on the serial console, e.g.
+`raw: 11.8 fps shown (target 12), 0 skipped | per frame: read 31 ms, convert 9 ms, display wait 4 ms` (MJPEG says `decode`).
+If "fps shown" is below the target, look at which number is biggest:
+
+* **read** (raw only): the SD card. `sd_card.c` now tries SDMMC 1-bit at 40 MHz first and only then SPI at 20 MHz
+  (`SD_PREFER_SDMMC`, `SD_SDMMC_FREQ_KHZ`, `SD_SPI_FREQ_KHZ`). The boot log line `Trying SDMMC 1-bit mode at ...` / the card info show which one won.
+* **convert / decode**: CPU. `sdkconfig.defaults` now sets 240 MHz and -O2 (ESP-IDF defaults are 160 MHz and -Og).
+  After changing it, delete `Smartwatch_OS/sdkconfig` (or `idf.py fullclean`) once, otherwise the old values stay.
+* **display wait**: LVGL / the panel. Smaller frames (doubled on the watch) help here too.
+
+Rule of thumb for raw files: bytes per second = width x height x 2 x fps. 410x502 @ 12 fps is ~4.9 MB/s, 205x251 @ 12 fps is ~1.2 MB/s.
+Raw reads now go through a 16 KB internal DMA buffer (`RAW_BOUNCE`) and are converted into the display buffer in the same pass.
