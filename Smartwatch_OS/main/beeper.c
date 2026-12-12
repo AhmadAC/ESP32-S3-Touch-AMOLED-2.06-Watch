@@ -4,6 +4,7 @@
 #include "mp3_player.h"
 #include "hardware_button.h"
 #include "phone_link.h"
+#include "task_util.h"
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
 #include "esp_log.h"
@@ -99,7 +100,6 @@ static void beep_task(void *arg) {
         audio_boost(false);
         s_stop = true;
         s_task = NULL;
-        vTaskDelete(NULL);
         return;
     }
     bool show = beeper_overlay_enabled();           // decided once per run
@@ -136,7 +136,6 @@ static void beep_task(void *arg) {
     s_stop = true;
     s_task = NULL;
     phone_link_status_changed();                    // phone: "beep": false (time-out, tap or button)
-    vTaskDelete(NULL);
 }
 
 bool beeper_start(uint32_t seconds) {
@@ -146,7 +145,8 @@ bool beeper_start(uint32_t seconds) {
     s_deadline_ms = now_ms() + seconds * 1000u;
     if (s_task) { s_stop = false; return true; }    // already beeping: just extend
     s_stop = false;
-    if (xTaskCreate(beep_task, "beeper", 6144, NULL, 5, &s_task) != pdPASS) { s_stop = true; s_task = NULL; return false; }
+    (void)beeper_overlay_enabled();                 // read NVS here: the job's PSRAM stack must not touch flash
+    if (media_task_run(beep_task, NULL, 5, &s_task) != pdPASS) { s_stop = true; s_task = NULL; return false; }
     return true;
 }
 

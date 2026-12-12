@@ -35,4 +35,22 @@ static inline BaseType_t task_create_retry(TaskFunction_t fn, const char *name, 
     return pdFAIL;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Media workers (task_util.c): MP3, WAV, video, picture, recorder, beeper and alarm jobs.
+//
+// Retrying is not enough while Bluetooth is on: the internal RAM then has NO free block big enough for a task stack.
+// These workers are created once at boot and never deleted. Their stacks are in PSRAM, so starting a job needs no
+// memory at all.
+//
+// RULES for a job function:
+//   * end with `return`, never vTaskDelete()
+//   * no flash access (NVS read/write, esp_partition, esp_restart): the flash cache is switched off during those
+//     and a PSRAM stack cannot be used then. Read settings in the caller, before starting the job.
+// ---------------------------------------------------------------------------------------------------------------
+void media_task_init(void);
+
+// Runs fn(arg) on a free worker at priority `prio`. *out (optional) is set before fn starts.
+// Returns pdFAIL only if every worker is busy (or media_task_init() failed).
+BaseType_t media_task_run(TaskFunction_t fn, void *arg, UBaseType_t prio, TaskHandle_t *out);
+
 #endif // TASK_UTIL_H

@@ -300,7 +300,6 @@ static void load_run(load_job_t *job) {
 
 static void load_task(void *arg) {
     load_run((load_job_t *)arg);
-    vTaskDelete(NULL);
 }
 
 static void launch_load(int idx) {
@@ -320,10 +319,10 @@ static void launch_load(int idx) {
     s_task_running = true;
     loading_text(idx);
     vlog_trace(TAG, "open: creating decode task");
-    if (task_create_retry(load_task, "img_load", 5120, job, 4, NULL, 4) != pdPASS) {
+    if (media_task_run(load_task, job, 4, NULL) != pdPASS) {
         // The internal RAM is too full for a decode task stack. The picture itself is decoded into PSRAM, so it
         // can still be shown: decode right here (the screen is busy for a moment, then the picture appears).
-        ESP_LOGW(TAG, "no RAM for a decode task (int_free=%u largest=%u): decoding in the UI task",
+        ESP_LOGW(TAG, "no free media worker (int_free=%u largest=%u): decoding in the UI task",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         load_run(job);                                   // frees the job; s_task_running is cleared inside

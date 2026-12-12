@@ -14,6 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "task_util.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -395,14 +396,13 @@ static void ring_task(void *arg) {
     }
     phone_link_tk_changed();
     ui_user_activity();
-    vTaskDelete(NULL);
 }
 
 static void ring_start(const char *label, uint8_t hour, uint8_t min) {
     if (s_ring_task) return;                          // already ringing: the second alarm is ignored
     snprintf(s_ring_label, sizeof(s_ring_label), "%s", label ? label : "");
     s_ring_h = hour; s_ring_m = min; s_ring_snooze = false; s_ring_stop = false;
-    if (xTaskCreate(ring_task, "alarm_ring", 6144, NULL, 6, &s_ring_task) != pdPASS) { s_ring_stop = true; s_ring_task = NULL; }
+    if (media_task_run(ring_task, NULL, 6, &s_ring_task) != pdPASS) { s_ring_stop = true; s_ring_task = NULL; }
 }
 
 bool alarm_test(void) {

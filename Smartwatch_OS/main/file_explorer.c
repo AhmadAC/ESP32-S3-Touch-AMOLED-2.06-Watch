@@ -479,7 +479,6 @@ static void wav_task_exit(char *filepath, FILE *f) {
     free(filepath);
     wav_playing = false;
     wav_task_handle = NULL;
-    vTaskDelete(NULL);
 }
 
 static void wav_play_task(void *arg) {
@@ -579,8 +578,8 @@ void play_wav_file(const char *filepath) {
     char *path_copy = strdup(filepath);
     if (!path_copy) return;
     wav_playing = true;
-    if (task_create_retry(wav_play_task, "wav_play", 4096, path_copy, 5, &wav_task_handle, 8) != pdPASS) {
-        ESP_LOGE(TAG, "[Audio Task] cannot start the WAV task (no internal RAM for its stack)");
+    if (media_task_run(wav_play_task, path_copy, 5, &wav_task_handle) != pdPASS) {
+        ESP_LOGE(TAG, "[Audio Task] cannot start the WAV task (no free media worker)");
         wav_playing = false;                 // otherwise the watch believes a WAV is playing for ever
         wav_task_handle = NULL;
         free(path_copy);
@@ -630,7 +629,6 @@ static void synth_tone_task(void *arg) {
     wav_playing = false;
     free(config);
     wav_task_handle = NULL;
-    vTaskDelete(NULL);
 }
 
 void play_synthesized_test_tone(uint8_t wave_type, uint32_t frequency) {
@@ -649,8 +647,8 @@ void play_synthesized_test_tone(uint8_t wave_type, uint32_t frequency) {
         config->wave_type = wave_type;
 
         wav_playing = true;
-        if (task_create_retry(synth_tone_task, "synth_task", 4096, config, 5, &wav_task_handle, 8) != pdPASS) {
-            ESP_LOGE(TAG, "[Synth Task] cannot start the test tone task (no internal RAM for its stack)");
+        if (media_task_run(synth_tone_task, config, 5, &wav_task_handle) != pdPASS) {
+            ESP_LOGE(TAG, "[Synth Task] cannot start the test tone task (no free media worker)");
             wav_playing = false;
             wav_task_handle = NULL;
             free(config);

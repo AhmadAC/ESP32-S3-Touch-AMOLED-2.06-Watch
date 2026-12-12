@@ -20,6 +20,8 @@
 #include "display_brightness.h"
 #include "usb_drive.h"
 #include "alarms.h"
+#include "task_util.h"
+#include "sd_card.h"
 
 static const char *TAG = "SmartwatchOS";
 
@@ -43,6 +45,9 @@ void app_main(void) {
         vlog_trace(TAG, "USB drive mode requested: skipping the normal start-up");
         usb_drive_boot_mode_run();   // ends with esp_restart()
     }
+
+    // 1c. Playback / recorder / beeper workers (PSRAM stacks, see task_util.h)
+    media_task_init();
 
     // 2. Init Time (Fallback to PDT)
     time_t now;
@@ -97,6 +102,10 @@ void app_main(void) {
     bsp_display_unlock();
     vlog_trace(TAG, "build_ui: done");
     vlog_heap(TAG, "after build_ui");
+
+    // Mount the SD card while internal RAM is still free: the driver and FatFs keep their buffers from then on.
+    // Without a card this only logs warnings; the apps try again when they are opened.
+    sd_card_mount();
 
     // 6. Delay and start background Wi-Fi (prevents hardware race conditions)
     vTaskDelay(pdMS_TO_TICKS(1000));

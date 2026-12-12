@@ -23,6 +23,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "task_util.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -185,8 +186,16 @@ static bool mic_open(mic_t *m) {
     cc.dma_desc_num = 6;
     cc.dma_frame_num = REC_FRAMES / 2;
     esp_err_t err = i2s_new_channel(&cc, NULL, &m->rx);
+    for (int shrink = 0; err != ESP_OK && shrink < 3; shrink++) {     // DMA RAM is tight: ask for smaller buffers
+        m->rx = NULL;
+        cc.dma_desc_num--;
+        cc.dma_frame_num /= 2;
+        ESP_LOGW(TAG, "mic_open: retry with %u x %u frames", (unsigned)cc.dma_desc_num, (unsigned)cc.dma_frame_num);
+        err = i2s_new_channel(&cc, NULL, &m->rx);
+    }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mic_open: i2s_new_channel failed: %s", esp_err_to_name(err));
+        m->rx = NULL;
         snprintf(s_err, sizeof(s_err), "I2S busy");
         return false;
     }
@@ -258,6 +267,7 @@ static void rec_task(void *arg) {
     memset(&mic, 0, sizeof(mic));
     FILE *f = NULL;
     int16_t *in = heap_caps_malloc(REC_FRAMES * 4, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!in) in = heap_caps_malloc(REC_FRAMES * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);   // the I2S driver copies into it
     uint8_t *wb = heap_caps_malloc(REC_WBUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!wb) wb = malloc(REC_WBUF);
     size_t wfill = 0;
@@ -358,7 +368,6 @@ static void rec_task(void *arg) {
     s_state = ok ? REC_IDLE : REC_ERROR;
     s_level = 0;
     s_task = NULL;
-    vTaskDelete(NULL);
 }
 
 // ---- UI ---------------------------------------------------------------------
@@ -376,10 +385,10 @@ static void rec_toggle_cb(lv_event_t *e) {
     s_stop = false;
     s_samples = 0;
     s_state = REC_STARTING;
-    if (xTaskCreate(rec_task, "recorder", 6144, NULL, 3, &s_task) != pdPASS) {
-        ESP_LOGE(TAG, "xTaskCreate(recorder) failed (int_free=%u)",
+    if (media_task_run(rec_task, NULL, 3, &s_task) != pdPASS) {
+        ESP_LOGE(TAG, "cannot start the recorder job (int_free=%u)",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-        snprintf(s_err, sizeof(s_err), "no memory for task");
+        snprintf(s_err, sizeof(s_err), "recorder is busy");
         s_state = REC_ERROR;
     }
 }

@@ -227,7 +227,6 @@ out:
     s_state = result;
     s_task_alive = false;
     vlog_trace(TAG, "task: exit");
-    vTaskDelete(NULL);
 }
 
 static void engine_stop_wait(void) {
@@ -256,8 +255,8 @@ static bool engine_start(const char *path) {
     }
     vlog_trace(TAG, "engine_start: %s", path);
     s_task_alive = true;
-    if (task_create_retry(mp3_task, "mp3_play", 8192, copy, 5, NULL, 8) != pdPASS) {
-        ESP_LOGE(TAG, "xTaskCreate(mp3_play) failed (int_free=%u largest=%u)",
+    if (media_task_run(mp3_task, copy, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "cannot start the MP3 job (int_free=%u largest=%u)",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         s_task_alive = false;
