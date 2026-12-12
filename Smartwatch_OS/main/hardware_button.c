@@ -186,6 +186,8 @@ static void button_task(void *pvParameters) {
                     } else if (boot_clicks == 0 && !axp2101_is_vbus_good() && ui_is_launcher_home()) {
                         ESP_LOGI(TAG, "BOOT: click on the home screen -> clock face");
                         ui_remote_open("clock");
+                    } else if (boot_clicks == 0 && ui_is_clock_face()) {
+                        ESP_LOGI(TAG, "BOOT: click on the clock face -> ignored (no volume change)");
                     } else if (boot_clicks == 0) {
                         vol_before = volume_get();
                         if (volume_is_muted()) volume_set(vol_before);
@@ -210,8 +212,10 @@ static void button_task(void *pvParameters) {
         if (!boot_up && !boot_swallow && !boot_long_done && (now - boot_down_ms) >= LONG_PRESS_MS) {
             boot_long_done = true;
             boot_clicks = 0;
-            volume_toggle_mute();
-            ui_notify_volume_changed();
+            if (!ui_is_clock_face()) {            // clock face: BOOT never touches the sound
+                volume_toggle_mute();
+                ui_notify_volume_changed();
+            }
         }
 
         switch (acc_poll(&boot_pic_acc, now)) {

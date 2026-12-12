@@ -903,6 +903,13 @@ bool ui_is_launcher_home(void) {
     return home;
 }
 
+bool ui_is_clock_face(void) {
+    if (!tv || !bsp_display_lock(500)) return false;
+    bool clk = (lv_tileview_get_tile_active(tv) == tile_clock) && !ap_overlay && !apps_active();
+    bsp_display_unlock();
+    return clk;
+}
+
 bool ui_is_home_or_clock(void) {
     if (!tv || !bsp_display_lock(500)) return false;
     lv_obj_t * act = lv_tileview_get_tile_active(tv);

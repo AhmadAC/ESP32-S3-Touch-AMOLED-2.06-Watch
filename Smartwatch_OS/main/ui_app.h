@@ -26,6 +26,8 @@ void ui_set_input_enabled(bool on);   // enable/disable touch (off while the scr
 
 // Power-button helpers (hardware_button.c)
 bool ui_is_launcher_home(void);       // the app grid is showing (no app / overlay open); false on the clock face
+/** True while the watch-face (clock) tile is showing and no app is open. BOOT must not change the volume there. */
+bool ui_is_clock_face(void);
 bool ui_is_home_or_clock(void);       // launcher or clock screen with no app / overlay open
 void ui_brightness_screen_show(void); // black screen with brightness slider and +-1 arrows; hides itself 2 s after the last touch
 void ui_brightness_screen_hide(void);
