@@ -19,6 +19,7 @@
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "task_util.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -842,7 +843,7 @@ void video_player_open(lv_obj_t *parent, const char *path) {
     char *dup = strdup(path);
     if (job) { job->path = dup; job->gen = s_gen; }      // the task reads these as soon as it starts
     s_task_running = true;
-    if (!job || !dup || xTaskCreate(is_raw_path(path) ? raw_task : vid_task, "vid_play", 6144, job, 4, NULL) != pdPASS) {
+    if (!job || !dup || task_create_retry(is_raw_path(path) ? raw_task : vid_task, "vid_play", 6144, job, 4, NULL, 8) != pdPASS) {
         ESP_LOGE(TAG, "cannot start the playback task");
         free(job); free(dup);
         s_task_running = false;

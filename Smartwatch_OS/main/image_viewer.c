@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "verbose_log.h"
+#include "task_util.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
@@ -241,8 +242,9 @@ static void show_message(const char *txt, bool error) {
     lv_obj_remove_flag(s_msg, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void load_task(void *arg) {
-    load_job_t *job = (load_job_t *)arg;
+// Decodes the picture of `job` (and of any picture queued meanwhile) and frees the job. Runs in the decode task, or,
+// when no task can be created (no internal RAM left for its stack), directly in the calling LVGL context.
+static void load_run(load_job_t *job) {
     for (;;) {
         vlog_trace(TAG, "load_task: start gen %u, stack free %u B", (unsigned)job->gen, (unsigned)uxTaskGetStackHighWaterMark(NULL));
         img_opts_t o;
@@ -294,6 +296,10 @@ static void load_task(void *arg) {
         if (!chain) break;
     }
     free(job);
+}
+
+static void load_task(void *arg) {
+    load_run((load_job_t *)arg);
     vTaskDelete(NULL);
 }
 
@@ -314,14 +320,13 @@ static void launch_load(int idx) {
     s_task_running = true;
     loading_text(idx);
     vlog_trace(TAG, "open: creating decode task");
-    if (xTaskCreate(load_task, "img_load", 5120, job, 4, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "xTaskCreate(img_load) failed (int_free=%u largest=%u)",
+    if (task_create_retry(load_task, "img_load", 5120, job, 4, NULL, 4) != pdPASS) {
+        // The internal RAM is too full for a decode task stack. The picture itself is decoded into PSRAM, so it
+        // can still be shown: decode right here (the screen is busy for a moment, then the picture appears).
+        ESP_LOGW(TAG, "no RAM for a decode task (int_free=%u largest=%u): decoding in the UI task",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        s_task_running = false;
-        free(job->path);
-        free(job);
-        show_message("Out of memory", true);
+        load_run(job);                                   // frees the job; s_task_running is cleared inside
     }
 }
 

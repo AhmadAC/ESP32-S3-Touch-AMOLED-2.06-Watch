@@ -33,6 +33,7 @@
 #include "video_player.h"
 #include "file_browser.h"
 #include "verbose_log.h"
+#include "task_util.h"
 
 static const char *TAG = "FILE_EXPLORER";
 
@@ -362,7 +363,22 @@ static void init_i2s_audio_locked(uint32_t sample_rate, uint16_t num_channels, u
     }
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    i2s_new_channel(&chan_cfg, &tx_chan, NULL);
+    esp_err_t ch_err = i2s_new_channel(&chan_cfg, &tx_chan, NULL);
+    for (int shrink = 0; ch_err != ESP_OK && shrink < 3; shrink++) {
+        // The DMA descriptors / buffers come from internal RAM, which is nearly full on the running watch:
+        // ask for smaller ones instead of ending up with no audio at all.
+        tx_chan = NULL;
+        chan_cfg.dma_desc_num  = chan_cfg.dma_desc_num > 3 ? chan_cfg.dma_desc_num - 1 : 2;
+        chan_cfg.dma_frame_num = chan_cfg.dma_frame_num > 64 ? chan_cfg.dma_frame_num / 2 : 32;
+        ESP_LOGW(TAG, "[I2S Audio] i2s_new_channel failed (%s), retry with %u x %u frames",
+                 esp_err_to_name(ch_err), (unsigned)chan_cfg.dma_desc_num, (unsigned)chan_cfg.dma_frame_num);
+        ch_err = i2s_new_channel(&chan_cfg, &tx_chan, NULL);
+    }
+    if (ch_err != ESP_OK) {
+        ESP_LOGE(TAG, "[I2S Audio] cannot create the I2S channel: %s", esp_err_to_name(ch_err));
+        tx_chan = NULL;
+        return;
+    }
 
     i2s_slot_mode_t slot_mode = (num_channels == 2) ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO;
     i2s_data_bit_width_t bits_cfg = I2S_DATA_BIT_WIDTH_16BIT;
@@ -392,8 +408,12 @@ static void init_i2s_audio_locked(uint32_t sample_rate, uint16_t num_channels, u
             },
         },
     };
-    i2s_channel_init_std_mode(tx_chan, &std_cfg);
-    i2s_channel_enable(tx_chan);
+    if (i2s_channel_init_std_mode(tx_chan, &std_cfg) != ESP_OK || i2s_channel_enable(tx_chan) != ESP_OK) {
+        ESP_LOGE(TAG, "[I2S Audio] cannot start the I2S channel");
+        i2s_del_channel(tx_chan);
+        tx_chan = NULL;
+        return;
+    }
 
     ESP_LOGI(TAG, "[I2S Audio] Enabling hardware PA on GPIO 46...");
     gpio_config_t io_conf = {
@@ -521,7 +541,8 @@ static void wav_play_task(void *arg) {
     init_i2s_audio(sample_rate, num_channels, bits_per_sample);
 
     size_t chunk_size = 4096;
-    uint8_t *buf = malloc(chunk_size);
+    uint8_t *buf = heap_caps_malloc(chunk_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = malloc(chunk_size);
     if (!buf) {
         wav_task_exit(filepath, f);
         return;
@@ -556,8 +577,14 @@ void play_wav_file(const char *filepath) {
     }
     
     char *path_copy = strdup(filepath);
+    if (!path_copy) return;
     wav_playing = true;
-    xTaskCreate(wav_play_task, "wav_play", 4096, path_copy, 5, &wav_task_handle);
+    if (task_create_retry(wav_play_task, "wav_play", 4096, path_copy, 5, &wav_task_handle, 8) != pdPASS) {
+        ESP_LOGE(TAG, "[Audio Task] cannot start the WAV task (no internal RAM for its stack)");
+        wav_playing = false;                 // otherwise the watch believes a WAV is playing for ever
+        wav_task_handle = NULL;
+        free(path_copy);
+    }
 }
 
 static void synth_tone_task(void *arg) {
@@ -622,7 +649,12 @@ void play_synthesized_test_tone(uint8_t wave_type, uint32_t frequency) {
         config->wave_type = wave_type;
 
         wav_playing = true;
-        xTaskCreate(synth_tone_task, "synth_task", 4096, config, 5, &wav_task_handle);
+        if (task_create_retry(synth_tone_task, "synth_task", 4096, config, 5, &wav_task_handle, 8) != pdPASS) {
+            ESP_LOGE(TAG, "[Synth Task] cannot start the test tone task (no internal RAM for its stack)");
+            wav_playing = false;
+            wav_task_handle = NULL;
+            free(config);
+        }
     }
 }
 

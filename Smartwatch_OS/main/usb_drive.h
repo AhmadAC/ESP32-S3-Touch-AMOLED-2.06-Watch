@@ -27,9 +27,9 @@
 #define USB_DRIVE_BOOT_CLICK 1
 #endif
 
-void usb_drive_init(void);            // starts the worker task (call once, from init_hardware_button())
+void usb_drive_init(void);            // nothing to start (the toggle task is created per click, see usb_drive.c)
 bool usb_drive_active(void);          // true while the PC owns the SD card (only in USB drive mode)
-void usb_drive_request_toggle(void);  // returns at once; the work happens in the worker task
+void usb_drive_request_toggle(void);  // returns at once; the work happens in a short-lived task
 
 // Called first thing in app_main() (after nvs_flash_init()): true when the previous run asked for USB drive mode.
 bool usb_drive_boot_requested(void);

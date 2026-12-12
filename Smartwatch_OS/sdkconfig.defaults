@@ -113,3 +113,11 @@ CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 CONFIG_TINYUSB_MSC_ENABLED=y
 CONFIG_TINYUSB_MSC_BUFSIZE=4096
 CONFIG_TINYUSB_CDC_ENABLED=n
+
+# --- Internal RAM relief (pictures, .bin / mjpeg video, wav and mp3 all failed with "Out of memory") ---------------
+# Every playback task needs a 4-8 KB stack from INTERNAL RAM and the running watch only had about 13 KB left, so
+# starting any of them could fail. These two settings move the Wi-Fi / lwIP buffers and the NimBLE host heap to PSRAM
+# (the Wi-Fi static RX buffers and the controller stay internal) and give back a good part of that RAM.
+# Needs a fresh sdkconfig (delete it once, or idf.py fullclean). The CI build always starts from this file.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y

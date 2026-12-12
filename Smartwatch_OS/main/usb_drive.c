@@ -27,6 +27,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "task_util.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,7 +46,7 @@ static const char *TAG = "USB_DRIVE";
 // the normal watch. usb_drive_boot_mode_run() clears it at once: a crash in USB mode cannot loop.
 static RTC_NOINIT_ATTR uint32_t s_boot_magic;
 
-static TaskHandle_t s_task = NULL;
+static volatile bool s_toggle_busy = false;    // a toggle is already being handled (quick clicks collapse into one)
 static bool s_boot_mode = false;               // running as the USB drive mode firmware (after the restart)
 static volatile bool s_exit_req = false;       // screen tapped in USB drive mode
 
@@ -159,21 +160,27 @@ static void do_toggle(void) {
     esp_restart();
 }
 
-static void worker(void *arg) {
+// The toggle used to run in a task that lived for ever and kept a 6 KB stack of INTERNAL RAM reserved, RAM that the
+// picture viewer, video, wav and mp3 tasks then missed ("Out of memory"). The task is now created per click and is
+// gone again as soon as it has refused / restarted. If even that does not fit, the toggle runs in the caller.
+static void toggle_task(void *arg) {
     (void)arg;
-    for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   // clears the count: several quick clicks collapse into one toggle
-        do_toggle();
-    }
+    do_toggle();                                   // restarts the watch, or returns when it refused
+    s_toggle_busy = false;
+    vTaskDelete(NULL);
 }
 
 void usb_drive_request_toggle(void) {
-    if (s_task) xTaskNotifyGive(s_task);
+    if (s_toggle_busy) return;                     // several quick clicks collapse into one toggle
+    s_toggle_busy = true;
+    if (task_create_retry(toggle_task, "usb_toggle", 6144, NULL, 4, NULL, 3) != pdPASS) {
+        do_toggle();
+        s_toggle_busy = false;
+    }
 }
 
 void usb_drive_init(void) {
-    if (s_task) return;
-    xTaskCreate(worker, "usb_drive", 6144, NULL, 4, &s_task);
+    // Nothing to start any more (no permanent worker task); kept so init_hardware_button() needs no change.
 }
 
 // ---------------------------------------------------------------------------------------------------------------

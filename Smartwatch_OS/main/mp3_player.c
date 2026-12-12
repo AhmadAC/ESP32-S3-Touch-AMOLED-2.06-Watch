@@ -5,6 +5,7 @@
 #include "ui_app.h"
 #include "hardware_button.h"          // is_screen_on
 #include "verbose_log.h"
+#include "task_util.h"
 #include "mp3dec.h"                      // chmorgan/esp-libhelix-mp3
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -255,7 +256,7 @@ static bool engine_start(const char *path) {
     }
     vlog_trace(TAG, "engine_start: %s", path);
     s_task_alive = true;
-    if (xTaskCreate(mp3_task, "mp3_play", 8192, copy, 5, NULL) != pdPASS) {
+    if (task_create_retry(mp3_task, "mp3_play", 8192, copy, 5, NULL, 8) != pdPASS) {
         ESP_LOGE(TAG, "xTaskCreate(mp3_play) failed (int_free=%u largest=%u)",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));

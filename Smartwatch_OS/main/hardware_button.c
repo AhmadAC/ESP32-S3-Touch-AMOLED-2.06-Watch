@@ -37,6 +37,8 @@ static const char *TAG = "HW_BUTTON";
 #define LOW_POWER_POLL_MS 40
 #define MIN_PRESS_MS      25
 #define CHARGE_SCREEN_BRIGHTNESS 25   // % brightness of the charging display (the chosen level is untouched)
+#define CHARGE_SCREEN_OFF_PCT    95   // charging display switches itself off from this battery level on
+#define CHARGE_SCREEN_REARM_PCT  90   // ... and may come back if the level falls below this while still plugged in
 
 volatile bool is_screen_on = true;
 
@@ -77,6 +79,10 @@ static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 // Off: the panel really goes dark on a charger too (and the watch may enter low-power mode while charging).
 static volatile bool s_chg_scr = true;
 
+// Set when the charging display was switched off because the battery reached CHARGE_SCREEN_OFF_PCT: it then stays
+// off until the cable is pulled, the screen is switched on again, or the level falls below CHARGE_SCREEN_REARM_PCT.
+static bool s_chg_full_off = false;
+
 bool charge_screen_enabled(void) { return s_chg_scr; }
 
 void charge_screen_set(bool on) {
@@ -95,6 +101,7 @@ void screen_set_on(bool on) {
     is_screen_on = on;
     ui_set_input_enabled(on);
     if (on) {
+        s_chg_full_off = false;
         low_power_exit();
         ui_charge_screen_show(false);          // the charging display (screen "off" on a charger) goes away
         ui_full_repaint();
@@ -103,11 +110,15 @@ void screen_set_on(bool on) {
         ui_user_activity();
     } else {
         ui_brightness_screen_hide();
-        if (s_chg_scr && axp2101_is_vbus_good()) {
+        bool vbus = axp2101_is_vbus_good();
+        if (s_chg_scr && vbus && battery_percent_shown() < CHARGE_SCREEN_OFF_PCT) {
             // On a charger the screen is not really dark: show the charge arc, dimmed (AMOLED, at night).
+            s_chg_full_off = false;
             ui_charge_screen_show(true);
             brightness_preview(CHARGE_SCREEN_BRIGHTNESS);
         } else {
+            // Not on a charger, or already (almost) full: the panel really goes dark.
+            s_chg_full_off = (s_chg_scr && vbus);
             brightness_backlight_off();
         }
     }
@@ -330,7 +341,17 @@ static void button_task(void *pvParameters) {
         if (!is_screen_on && (uint32_t)(now - chg_check_ms) >= 1000) {
             chg_check_ms = now;
             bool vbus = axp2101_is_vbus_good();
-            if (vbus && s_chg_scr && !ui_charge_screen_active()) {
+            int  pct  = vbus ? battery_percent_shown() : -1;           // same number as the arc and the top-right icon
+            if (!vbus) s_chg_full_off = false;                          // cable pulled: arm again for the next charge
+            else if (s_chg_full_off && pct >= 0 && pct < CHARGE_SCREEN_REARM_PCT) s_chg_full_off = false;
+
+            if (vbus && s_chg_scr && ui_charge_screen_active() && pct >= CHARGE_SCREEN_OFF_PCT) {
+                // Charging display is up and the battery is 95 % or more: switch it off, the panel goes dark.
+                ESP_LOGI(TAG, "Charging screen: battery %d%% >= %d%% -> screen off", pct, CHARGE_SCREEN_OFF_PCT);
+                s_chg_full_off = true;
+                ui_charge_screen_show(false);
+                brightness_backlight_off();
+            } else if (vbus && s_chg_scr && !s_chg_full_off && !ui_charge_screen_active()) {
                 low_power_exit();
                 ui_charge_screen_show(true);
                 vTaskDelay(pdMS_TO_TICKS(80));
