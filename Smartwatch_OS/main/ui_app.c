@@ -896,6 +896,13 @@ void ui_set_input_enabled(bool on) {
 // ---------------------------------------------------------------------------
 // Power-button screens: brightness (3 clicks) and the charging display (screen "off" while on a charger)
 // ---------------------------------------------------------------------------
+bool ui_is_launcher_home(void) {
+    if (!tv || !bsp_display_lock(500)) return false;
+    bool home = (lv_tileview_get_tile_active(tv) == tile_launcher) && !ap_overlay && !apps_active();
+    bsp_display_unlock();
+    return home;
+}
+
 bool ui_is_home_or_clock(void) {
     if (!tv || !bsp_display_lock(500)) return false;
     lv_obj_t * act = lv_tileview_get_tile_active(tv);
@@ -1690,6 +1697,8 @@ bool ui_remote_open(const char * name) {
     else if (!strcmp(name, "servo"))      { apps_open_servo(NULL);    is_app = true; }
     else if (!strcmp(name, "notify"))     { apps_open_notify(NULL);   is_app = true; }
     else if (!strcmp(name, "dog"))        { apps_open_dog(NULL);      is_app = true; }
+    else if (!strcmp(name, "alarm"))      { apps_open_alarm(NULL);     is_app = true; }
+    else if (!strcmp(name, "stopwatch"))  { apps_open_stopwatch(NULL); is_app = true; }
     else ok = false;
 
     if (is_app) {

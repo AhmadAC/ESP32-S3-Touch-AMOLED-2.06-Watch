@@ -3,7 +3,7 @@
 // Native vector-style home screen. Each app is a rounded tile with a glyph
 // composed of LVGL primitives, so it always renders (no image assets needed).
 #include "launcher_icons.h"
-#include "apps_hub.h"     // apps_open_notify / apps_open_dog (the Notify and Dog icons are wired here, so the call signature stays unchanged)
+#include "apps_hub.h"     // apps_open_notify / dog / alarm / stopwatch (those icons are wired here, so the call signature stays unchanged)
 #include "dog_icon.h"     // cobot.svg rendered as an image
 #include "servo_icon.h"   // SG90 servo artwork (tools/servo_icon.svg)
 #include <stddef.h>
@@ -18,6 +18,7 @@
 #define ROW_3        510
 #define ROW_4        710
 #define ROW_5        910
+#define ROW_6        1110
 #define PANEL_W      410
 #define PANEL_H      502
 
@@ -137,6 +138,25 @@ static void glyph_notify(lv_obj_t * t, lv_color_t tile_col) {
     (void)tile_col;
 }
 
+static void glyph_stopwatch(lv_obj_t * t, lv_color_t tile_col) {
+    lv_color_t w = lv_color_white();
+    shape(t, 18, 10, 3, w, 0, -44);                         // crown button
+    ring(t, 78, 7, w, w, LV_OPA_TRANSP, 0, 6);              // case
+    shape(t, 6, 26, 3, w, 0, -4);                           // hand
+    shape(t, 12, 12, LV_RADIUS_CIRCLE, w, 0, 6);            // hub
+    shape(t, 10, 6, 3, w, 36, -30);                         // side button
+    (void)tile_col;
+}
+
+static void glyph_alarm(lv_obj_t * t, lv_color_t tile_col) {
+    lv_color_t w = lv_color_white();
+    ring(t, 76, 7, w, w, LV_OPA_TRANSP, 0, 6);              // face
+    shape(t, 6, 22, 3, w, 0, -2);                           // minute hand
+    shape(t, 18, 6, 3, w, 8, 6);                            // hour hand
+    ring(t, 26, 7, w, tile_col, LV_OPA_COVER, -34, -30);    // bells
+    ring(t, 26, 7, w, tile_col, LV_OPA_COVER, 34, -30);
+}
+
 // The Dog tile is the one exception to "plain LVGL shapes": it shows the cobot.svg artwork as an image (dog_icon.c).
 static void glyph_dog(lv_obj_t * t, lv_color_t tile_col) {
     (void)tile_col;
@@ -201,9 +221,12 @@ void launcher_icons_create(lv_obj_t * parent,
     make_app(page, COL_LEFT,  ROW_5,      lv_color_hex(0xFB8C00), "Notify",   glyph_notify,   apps_open_notify);
     make_app(page, COL_RIGHT, ROW_5,      lv_color_hex(0x1E293B), "Dog",      glyph_dog,      apps_open_dog);
 
+    make_app(page, COL_LEFT,  ROW_6,      lv_color_hex(0x26A69A), "Stopwatch", glyph_stopwatch, apps_open_stopwatch);
+    make_app(page, COL_RIGHT, ROW_6,      lv_color_hex(0xFFA000), "Alarm",     glyph_alarm,     apps_open_alarm);
+
     lv_obj_t * pad = lv_obj_create(page);                   // empty spacer: room to scroll the last row clear
     lv_obj_remove_style_all(pad);
     lv_obj_set_size(pad, 1, 1);
-    lv_obj_set_pos(pad, 0, ROW_5 + ICON_SIZE + LABEL_GAP + 60);
+    lv_obj_set_pos(pad, 0, ROW_6 + ICON_SIZE + LABEL_GAP + 60);
     lv_obj_remove_flag(pad, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }

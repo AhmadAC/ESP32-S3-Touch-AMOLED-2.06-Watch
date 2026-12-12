@@ -19,6 +19,7 @@
 #include "phone_link.h"
 #include "display_brightness.h"
 #include "usb_drive.h"
+#include "alarms.h"
 
 static const char *TAG = "SmartwatchOS";
 
@@ -102,6 +103,7 @@ void app_main(void) {
     vlog_trace(TAG, "init_wifi: start");
     init_wifi();
     vlog_trace(TAG, "init_wifi: done");
+    alarms_init();        // alarm clock timer (needs the time zone set above); the stopwatch needs no init
     phone_link_start();   // BLE GATT server + HTTP API for the phone app
     vlog_trace(TAG, "phone_link_start: done, app_main returning");
 }

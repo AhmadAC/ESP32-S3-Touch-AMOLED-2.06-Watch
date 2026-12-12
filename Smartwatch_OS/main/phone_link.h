@@ -27,6 +27,7 @@ bool phone_link_bt_busy(void);
 // first 30 s. Any phone command / transfer / notification switches back to the fast interval for a few seconds.
 bool phone_link_eco_enabled(void);
 void phone_link_eco_set(bool on);
+void phone_link_tk_changed(void);      // alarms / stopwatch changed: push the new list to the phone app (safe from any task)
 void phone_link_wake(void);            // the screen was switched on: advertise fast again for a while (no phone connected)
 
 #endif

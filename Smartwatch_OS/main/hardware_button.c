@@ -14,6 +14,7 @@
 #include "phone_link.h"
 #include "display_brightness.h"
 #include "beeper.h"
+#include "alarms.h"
 #include "apps_hub.h"
 #include "usb_drive.h"
 #include "freertos/FreeRTOS.h"
@@ -46,7 +47,7 @@ static bool deep_idle_ok(void) {
            !is_camera_connected() && !camera_is_recording() &&
            get_reboot_timer() < 0 && wifi_app_link_state() != WIFI_LINK_AP &&
            !apps_busy() && !usb_drive_active() &&   // USB drive needs the full clock and a live screen
-           !beeper_active();                        // the beep may play with the screen off (Beeping screen: off)
+           !beeper_active() && !alarm_ringing();    // the beep may play with the screen off (Beeping screen: off); an alarm rings
 }
 
 typedef enum { GEST_NONE = 0, GEST_CLICK, GEST_DOUBLE, GEST_TRIPLE } gesture_t;
@@ -148,11 +149,15 @@ static void button_task(void *pvParameters) {
             if (!boot_up) {
                 boot_down_ms = now;
                 boot_long_done = false;
-                if (beeper_active()) {
+                if (alarm_ringing()) {
+                    alarm_stop();                   // alarm clock: this press dismisses it
+                    boot_swallow = true;
+                } else if (beeper_active()) {
                     beeper_stop();                  // find-my-watch alarm: this press only silences it
                     boot_swallow = true;
                 } else if (!is_screen_on) {
                     screen_set_on(true);
+                    if (!axp2101_is_vbus_good()) ui_remote_open("clock");   // no USB: BOOT on a dark watch shows the clock face
                     boot_swallow = true;
                 } else {
                     boot_swallow = false;
@@ -178,6 +183,9 @@ static void button_task(void *pvParameters) {
                         ESP_LOGI(TAG, "BOOT: click with USB power on the home screen -> USB drive on");
                         usb_drive_request_toggle();
 #endif
+                    } else if (boot_clicks == 0 && !axp2101_is_vbus_good() && ui_is_launcher_home()) {
+                        ESP_LOGI(TAG, "BOOT: click on the home screen -> clock face");
+                        ui_remote_open("clock");
                     } else if (boot_clicks == 0) {
                         vol_before = volume_get();
                         if (volume_is_muted()) volume_set(vol_before);
@@ -252,7 +260,10 @@ static void button_task(void *pvParameters) {
             }
 
             if (pwr_short && !swallow) {
-                if (beeper_active()) {
+                if (alarm_ringing()) {
+                    alarm_stop();                   // alarm clock: this press dismisses it
+                    pwr_acc.clicks = 0;
+                } else if (beeper_active()) {
                     beeper_stop();                  // find-my-watch alarm: this press only silences it
                     pwr_acc.clicks = 0;
                 } else if (!is_screen_on) {

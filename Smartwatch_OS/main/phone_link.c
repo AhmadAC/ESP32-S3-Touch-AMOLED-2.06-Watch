@@ -11,6 +11,7 @@
 #include "beeper.h"
 #include "hardware_button.h"
 #include "volume.h"
+#include "alarms.h"
 #include "low_power.h"
 
 #include <stdio.h>
@@ -219,7 +220,7 @@ static void clock_reload_ble_task(void *arg) {
 // ---------------------------------------------------------------- remote control worker
 // Screen / app / volume / Wi-Fi commands touch LVGL, NVS and the radio: they must not run on the NimBLE host task or the HTTP task.
 // They are queued here and executed by one small task, which also pushes the watch state ("CTL:{...}") to the phone afterwards.
-typedef enum { CTL_PUSH, CTL_SCREEN, CTL_APP, CTL_BACK, CTL_VOLUME, CTL_MUTE, CTL_WIFI, CTL_TIMEOUT, CTL_PSAVE, CTL_REBOOT } ctl_op_t;
+typedef enum { CTL_PUSH, CTL_SCREEN, CTL_APP, CTL_BACK, CTL_VOLUME, CTL_MUTE, CTL_WIFI, CTL_TIMEOUT, CTL_PSAVE, CTL_REBOOT, CTL_TK } ctl_op_t;
 typedef struct { uint8_t op; int32_t arg; char name[12]; } ctl_msg_t;
 static QueueHandle_t s_ctl_q = NULL;
 
@@ -244,10 +245,53 @@ static void send_ctl_line(void) {
     if (n > 0 && n < (int)sizeof(line)) ble_send_dat((const uint8_t *)line, (size_t)n);
 }
 
+// ---- alarms + stopwatch -> phone. BLE: TKBEGIN, AL x n, LAP x m, TKEND (each line fits one notification). HTTP: GET /api/timekeep.
+static void tk_send_tag(const char *tag, cJSON *j) {
+    char *s = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    if (!s) return;
+    char line[160];
+    int n = snprintf(line, sizeof(line), "%s:%s\n", tag, s);
+    free(s);
+    if (n > 0 && n < (int)sizeof(line)) ble_send_dat((const uint8_t *)line, (size_t)n);
+}
+
+static cJSON *tk_alarm_json(const alarm_t *a) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "i", a->id);
+    cJSON_AddNumberToObject(o, "h", a->hour);
+    cJSON_AddNumberToObject(o, "m", a->min);
+    cJSON_AddNumberToObject(o, "d", a->days);          // bit0 = Sunday ... bit6 = Saturday, 0 = once
+    cJSON_AddBoolToObject(o, "e", a->enabled);
+    cJSON_AddStringToObject(o, "l", a->label);
+    return o;
+}
+
+static void send_tk_lines(void) {
+    tk_send_tag("TKBEGIN", cJSON_CreateObject());
+    alarm_t a;
+    for (int i = 0; alarms_get_at(i, &a); i++) tk_send_tag("AL", tk_alarm_json(&a));
+    int nl = sw_lap_count();
+    for (int i = 0; i < nl; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "n", i + 1);
+        cJSON_AddNumberToObject(o, "t", sw_lap_total_ms(i));
+        tk_send_tag("LAP", o);
+    }
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddBoolToObject(e, "run", sw_running());
+    cJSON_AddNumberToObject(e, "ms", sw_elapsed_ms());
+    cJSON_AddBoolToObject(e, "ring", alarm_ringing());
+    tk_send_tag("TKEND", e);
+}
+
+void phone_link_tk_changed(void) { ctl_post(CTL_TK, 0, NULL); }
+
 static void ctl_task(void *arg) {
     (void)arg;
     ctl_msg_t m;
     int64_t push_at = 0;                                   // µs; 0 = nothing to push
+    bool tk_pending = false;                               // alarms / stopwatch changed: send TKBEGIN..TKEND with the next push
     for (;;) {
         TickType_t wait = portMAX_DELAY;
         if (push_at) {
@@ -296,6 +340,9 @@ static void ctl_task(void *arg) {
                 vTaskDelay(pdMS_TO_TICKS(400));
                 esp_restart();
                 break;
+            case CTL_TK:
+                tk_pending = true;
+                break;
             case CTL_PUSH:
             default:
                 break;
@@ -305,6 +352,7 @@ static void ctl_task(void *arg) {
             push_at = 0;
             ble_notify_status();
             send_ctl_line();
+            if (tk_pending) { tk_pending = false; send_tk_lines(); }
         }
     }
 }
@@ -331,6 +379,7 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
         if (!strcmp(cmd, "time")) {
             const cJSON *e = cJSON_GetObjectItem(j, "epoch"), *z = cJSON_GetObjectItem(j, "tz");
             ok = cJSON_IsNumber(e) && wifi_app_set_time((long)e->valuedouble, cJSON_IsNumber(z) ? (long)z->valuedouble : 0);
+            if (ok) alarms_reschedule();                        // the clock (and maybe the time zone) moved: re-arm the alarm timer
         } else if (!strcmp(cmd, "wifi")) {
             const cJSON *s = cJSON_GetObjectItem(j, "ssid"), *p = cJSON_GetObjectItem(j, "pass"), *i = cJSON_GetObjectItem(j, "identity");
             ok = cJSON_IsString(s) && s->valuestring[0] &&
@@ -393,6 +442,54 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
         } else if (!strcmp(cmd, "ble_eco")) {
             bool on;
             if (json_flag(j, "on", &on)) { phone_link_eco_set(on); ok = true; }
+        } else if (!strcmp(cmd, "tk_get")) {
+            ok = ctl_post(CTL_TK, 0, NULL);
+        } else if (!strcmp(cmd, "alarm_set")) {
+            // {"cmd":"alarm_set","id":3 (omit = new),"h":7,"m":30,"d":62 (bit0 Sun..bit6 Sat, 0 = once),"e":true,"l":"Work"}
+            const cJSON *id = cJSON_GetObjectItem(j, "id"), *h = cJSON_GetObjectItem(j, "h"), *m = cJSON_GetObjectItem(j, "m");
+            const cJSON *d = cJSON_GetObjectItem(j, "d"), *l = cJSON_GetObjectItem(j, "l");
+            alarm_t a; memset(&a, 0, sizeof(a));
+            a.enabled = true;
+            bool en;
+            if (json_flag(j, "e", &en)) a.enabled = en;
+            if (cJSON_IsNumber(id)) alarms_get((uint8_t)id->valuedouble, &a);        // start from the stored alarm when editing
+            if (cJSON_IsNumber(id)) a.id = (uint8_t)id->valuedouble;
+            if (json_flag(j, "e", &en)) a.enabled = en;
+            if (cJSON_IsNumber(h) && h->valuedouble >= 0 && h->valuedouble < 24) a.hour = (uint8_t)h->valuedouble;
+            if (cJSON_IsNumber(m) && m->valuedouble >= 0 && m->valuedouble < 60) a.min = (uint8_t)m->valuedouble;
+            if (cJSON_IsNumber(d)) a.days = (uint8_t)((int)d->valuedouble & 0x7F);
+            if (cJSON_IsString(l)) snprintf(a.label, sizeof(a.label), "%s", l->valuestring);
+            alarm_t cur;
+            if (cJSON_IsNumber(id) && alarms_get(a.id, &cur)) ok = alarms_update(&a);
+            else ok = alarms_add(&a) > 0;
+            if (!ok && from_ble) ble_send_dat_line("ERR", "alarm_set", false, "Alarm list full");
+        } else if (!strcmp(cmd, "alarm_del")) {
+            const cJSON *id = cJSON_GetObjectItem(j, "id");
+            if (cJSON_IsNumber(id)) ok = alarms_remove((uint8_t)id->valuedouble);
+        } else if (!strcmp(cmd, "alarm_en")) {
+            const cJSON *id = cJSON_GetObjectItem(j, "id");
+            bool on;
+            if (cJSON_IsNumber(id) && json_flag(j, "on", &on)) ok = alarms_set_enabled((uint8_t)id->valuedouble, on);
+        } else if (!strcmp(cmd, "alarm_test")) {
+            ok = alarm_test();
+        } else if (!strcmp(cmd, "alarm_stop")) {
+            alarm_stop(); ok = true;
+        } else if (!strcmp(cmd, "alarm_snooze")) {
+            alarm_snooze(); ok = true;
+        } else if (!strcmp(cmd, "sw")) {
+            // {"cmd":"sw","op":"start|stop|toggle|reset|lap|lap_clear"}
+            const cJSON *op = cJSON_GetObjectItem(j, "op");
+            if (cJSON_IsString(op)) {
+                const char *o = op->valuestring;
+                ok = true;
+                if      (!strcmp(o, "start"))     sw_start();
+                else if (!strcmp(o, "stop"))      sw_stop();
+                else if (!strcmp(o, "toggle"))    { if (sw_running()) sw_stop(); else sw_start(); }
+                else if (!strcmp(o, "reset"))     sw_reset();
+                else if (!strcmp(o, "lap"))       ok = sw_lap();
+                else if (!strcmp(o, "lap_clear")) sw_laps_clear();
+                else ok = false;
+            }
         } else if (!strcmp(cmd, "reboot")) {
             ok = ctl_post(CTL_REBOOT, 0, NULL);
         } else if (!strcmp(cmd, "charge_screen")) {
@@ -527,6 +624,32 @@ static esp_err_t h_status(httpd_req_t *r) {
     build_status(out, sizeof(out), false, true);
     httpd_resp_set_type(r, "application/json");
     return httpd_resp_sendstr(r, out);
+}
+
+static esp_err_t h_timekeep(httpd_req_t *r) {
+    cors(r);
+    if (!authorised(r)) { httpd_resp_set_status(r, "401 Unauthorized"); return httpd_resp_sendstr(r, "{\"error\":\"locked\"}"); }
+    cJSON *j = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(j, "alarms");
+    alarm_t a;
+    for (int i = 0; alarms_get_at(i, &a); i++) cJSON_AddItemToArray(arr, tk_alarm_json(&a));
+    cJSON *laps = cJSON_AddArrayToObject(j, "laps");
+    for (int i = 0; i < sw_lap_count(); i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "n", i + 1);
+        cJSON_AddNumberToObject(o, "t", sw_lap_total_ms(i));
+        cJSON_AddItemToArray(laps, o);
+    }
+    cJSON_AddBoolToObject(j, "run", sw_running());
+    cJSON_AddNumberToObject(j, "ms", sw_elapsed_ms());
+    cJSON_AddBoolToObject(j, "ring", alarm_ringing());
+    char *s = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    if (!s) return httpd_resp_send_500(r);
+    httpd_resp_set_type(r, "application/json");
+    esp_err_t rc = httpd_resp_sendstr(r, s);
+    free(s);
+    return rc;
 }
 
 static esp_err_t h_cmd(httpd_req_t *r) {
@@ -828,6 +951,7 @@ static void http_start(void) {
     static const httpd_uri_t uris[] = {
         { .uri = "/api/status",    .method = HTTP_GET,     .handler = h_status },
         { .uri = "/api/cmd",       .method = HTTP_POST,    .handler = h_cmd },
+        { .uri = "/api/timekeep",  .method = HTTP_GET,     .handler = h_timekeep },
         { .uri = "/api/wifi/scan", .method = HTTP_GET,     .handler = h_wifi_scan },
         { .uri = "/api/sd/ls",     .method = HTTP_GET,     .handler = h_sd_ls },
         { .uri = "/api/sd/file",   .method = HTTP_GET,     .handler = h_sd_get_file },

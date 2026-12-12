@@ -25,6 +25,7 @@ void ui_user_activity(void);          // reset the screen-off inactivity timer
 void ui_set_input_enabled(bool on);   // enable/disable touch (off while the screen is dark)
 
 // Power-button helpers (hardware_button.c)
+bool ui_is_launcher_home(void);       // the app grid is showing (no app / overlay open); false on the clock face
 bool ui_is_home_or_clock(void);       // launcher or clock screen with no app / overlay open
 void ui_brightness_screen_show(void); // black screen with brightness slider and +-1 arrows; hides itself 2 s after the last touch
 void ui_brightness_screen_hide(void);
@@ -33,7 +34,7 @@ void ui_charge_screen_show(bool on);  // "screen off" while a charger is attache
 bool ui_charge_screen_active(void);
 
 // Phone-app remote control (phone_link.c). All of them take the LVGL lock themselves; call from a normal task, not the LVGL task.
-bool        ui_remote_open(const char *name);   // "home" "clock" "settings" "camera" "files" "recorder" "hand" "car" "servo" "notify" "dog"
+bool        ui_remote_open(const char *name);   // "home" "clock" "settings" "camera" "files" "recorder" "hand" "car" "servo" "notify" "dog" "alarm" "stopwatch"
 void        ui_remote_back(void);               // same as one POWER click: one level back
 const char *ui_current_app(void);               // "home" "clock" "settings" "camera" "files" "ap" or an app name ("app" = opened by touch)
 void        ui_app_name_set(const char *name);  // apps_hub.c clears it when an app closes
