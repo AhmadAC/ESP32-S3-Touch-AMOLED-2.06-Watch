@@ -45,7 +45,8 @@ static bool deep_idle_ok(void) {
     return !mp3_player_is_playing() && !file_explorer_media_active() &&
            !is_camera_connected() && !camera_is_recording() &&
            get_reboot_timer() < 0 && wifi_app_link_state() != WIFI_LINK_AP &&
-           !apps_busy() && !usb_drive_active();   // USB drive needs the full clock and a live screen
+           !apps_busy() && !usb_drive_active() &&   // USB drive needs the full clock and a live screen
+           !beeper_active();                        // the beep may play with the screen off (Beeping screen: off)
 }
 
 typedef enum { GEST_NONE = 0, GEST_CLICK, GEST_DOUBLE, GEST_TRIPLE } gesture_t;
@@ -110,6 +111,8 @@ void screen_set_on(bool on) {
         }
     }
     ESP_LOGI(TAG, "Display %s", on ? "ON" : "OFF");
+    if (on) phone_link_wake();                 // not connected + slow advertising: go back to fast for a while
+    phone_link_status_changed();               // phone app: screen on / off
 }
 
 static void button_task(void *pvParameters) {

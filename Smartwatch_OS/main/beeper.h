@@ -16,4 +16,10 @@ bool beeper_start(uint32_t seconds);   // returns at once (plays in its own task
 void beeper_stop(void);                // idempotent, returns at once
 bool beeper_active(void);
 
+// "Beeping screen" switch (phone app, saved in NVS, default on). On: the beeper wakes the watch and shows the red
+// "Beeping..." screen. Off: the sound plays but the screen is left alone (a dark watch stays dark = less battery);
+// the beep still stops on a phone "Stop", any POWER / BOOT press or the time-out.
+bool beeper_overlay_enabled(void);
+void beeper_overlay_set(bool on);
+
 #endif

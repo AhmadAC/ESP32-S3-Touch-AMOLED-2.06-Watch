@@ -8,6 +8,7 @@
 #include "lvgl.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -28,6 +29,28 @@ static volatile bool     s_stop = true;
 static volatile uint32_t s_deadline_ms;
 static TaskHandle_t      s_task = NULL;
 static lv_obj_t         *s_overlay = NULL;
+static volatile int      s_ovl_en = -1;         // -1 = not read from NVS yet; default on
+
+bool beeper_overlay_enabled(void) {
+    if (s_ovl_en < 0) {
+        uint8_t v = 1;
+        nvs_handle_t h;
+        if (nvs_open("smartwatch", NVS_READONLY, &h) == ESP_OK) { nvs_get_u8(h, "beep_ovl", &v); nvs_close(h); }
+        s_ovl_en = v ? 1 : 0;
+    }
+    return s_ovl_en == 1;
+}
+
+void beeper_overlay_set(bool on) {
+    s_ovl_en = on ? 1 : 0;
+    nvs_handle_t h;
+    if (nvs_open("smartwatch", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "beep_ovl", on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "Beeping screen %s", on ? "enabled" : "disabled");
+}
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -79,8 +102,11 @@ static void beep_task(void *arg) {
         vTaskDelete(NULL);
         return;
     }
-    if (!is_screen_on) screen_set_on(true);         // also leaves low-power mode
-    overlay_show();
+    bool show = beeper_overlay_enabled();           // decided once per run
+    if (show) {
+        if (!is_screen_on) screen_set_on(true);     // also leaves low-power mode
+        overlay_show();
+    }
     ESP_LOGI(TAG, "beeping");
     phone_link_status_changed();                    // phone: "beep": true
 
@@ -106,7 +132,7 @@ static void beep_task(void *arg) {
     ESP_LOGI(TAG, "stopped");
     audio_out_release();
     audio_boost(false);                             // back to the user's volume / mute setting
-    overlay_hide();
+    if (show) overlay_hide();
     s_stop = true;
     s_task = NULL;
     phone_link_status_changed();                    // phone: "beep": false (time-out, tap or button)

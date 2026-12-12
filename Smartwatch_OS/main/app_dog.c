@@ -1,18 +1,23 @@
 // File: Smartwatch_OS/main/app_dog.c
 //
-// Dog remote over ESP-NOW. It controls the robot dog (firmware: main/dog_espnow.cpp) exactly like the Car app controls
-// the car, and has a second screen with gesture buttons.
+// Dog remote over ESP-NOW. It controls the robot dog (firmware: main/dog_espnow.cpp).
 //
-//   DRIVE screen (same layout and behaviour as the Car app)
-//     FORWARD / BACKWARD / LEFT / RIGHT / STOP, a SPEED slider, BARK (where the car has LIGHTS), MODE: HOLD / LATCH,
-//     GYRO / ZERO. HOLD: the dog walks only while a button is held. LATCH: FORWARD / BACKWARD keep walking,
-//     LEFT / RIGHT steer (tap again to centre), STOP stops. GYRO: tilt the watch forward / back to walk forward / back
-//     and roll (or yaw: tap the readout line) to steer; hold the watch still for ~1 s while it calibrates.
-//     Letting go / STOP: the dog finishes with a stand pose.
-//   GESTURE screen (app_dog_gestures.c)
-//     One button per gesture: stand, sit, relax, crawl, leap, steps, four waves, two stretches, bark, beep, volume,
-//     obstacle sensor on/off.
-//   BOOT button, single click: switch between the two screens (routed here by hardware_button.c).
+//   One scrolling screen (app_dog_ui.c), swipe up / down. Sections:
+//     MOTION   STOP, Stand, Sit, Crawl, Leap, Stretch Dn, Stretch Bk, Step Fwd, Step Bwd (same buttons as the web app)
+//     TRICKS   four waves, relax
+//     SOUND    bark, beep, volume - / +
+//     SENSOR   obstacle sensor on / off, live distance, safety halt threshold, tripped / cleared action and audio
+//     GYRO     speed slider, GYRO on / off, ZERO. GYRO: tilt the watch forward / back to walk forward / back and roll
+//              (or yaw: tap the readout line) to steer; hold the watch still for ~1 s while it calibrates.
+//   BOOT button, single click: scroll to the next section (routed here by hardware_button.c).
+//
+// Obstacle sensor. Like the web app, the watch does the thinking: the dog reports its ultrasonic distance and whether the
+// sensor is armed in every STATUS packet. While armed, a reading below the threshold TRIPS (action + audio run once);
+// two readings at or above the threshold in a row CLEAR it (action + audio run once). Tripped actions: Sit, Stop, Walk Back,
+// None. Cleared actions: Stand Up, Walk Fwd, None. Audio: Test Tone (beep), Dog Bark, Mute. A tripped action other than
+// None ends gyro mode first so the gyro cannot walk the dog on. The ENABLED / DISABLED button sends the dog's own
+// "sensor on / off" toggle gesture and shows the armed flag the dog reports. The threshold and the four choices are
+// kept in flash (NVS namespace "dogapp"). The dog's built-in safety halt keeps the threshold stored in the dog.
 //
 // Link: no pairing and no router. The app broadcasts DISCOVER while it hops over the Wi-Fi channels (6, 1, 11, then the
 // rest; the dog's own access point is on channel 6) until the dog answers with a STATUS packet. Header: SEARCH CH n,
@@ -20,12 +25,13 @@
 // Control packets go out 20 times a second; the dog stops by itself when they stop (0.5 s).
 //
 // Optional /sdcard/robot.cfg keys used here: dog_mac (aim at one dog; normally leave out), speed (starting speed),
-// turn_throttle, roll_sign / pitch_sign / yaw_sign (flip a gyro axis). Packets: dog_packet_t in robot_link.h.
+// roll_sign / pitch_sign / yaw_sign (flip a gyro axis). Packets: dog_packet_t in robot_link.h.
 #include "app_dog.h"
 #include "app_dog_internal.h"
 #include "apps_hub.h"
 #include "robot_link.h"
 #include "qmi8658.h"
+#include "nvs.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -54,17 +60,21 @@ static const char *TAG = "APP_DOG";
 #define GESTURE_HOLD_MS      350     // a gesture is repeated in the control packets for this long (the radio is lossy)
 #define UI_TICK_MS           60      // BOOT click latency; the labels refresh every 3rd tick
 
+// ---- obstacle sensor ----
+#define SENSOR_CLEAR_READINGS 2      // readings at or above the threshold in a row before "cleared" fires
+#define NVS_NS               "dogapp"
+
 static const uint8_t HOP_ORDER[13] = { 6, 1, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13 };
 
-enum { D_NONE = 0, D_FWD, D_BACK, D_LEFT, D_RIGHT, D_STOP };
-enum { G_OFF = 0, G_CALIB = 1, G_RUN = 2, G_MISSING = 3 };
-enum { PAGE_DRIVE = 0, PAGE_GESTURES = 1 };
+#define G_OFF     DOG_GYRO_OFF
+#define G_CALIB   DOG_GYRO_CALIB
+#define G_RUN     DOG_GYRO_RUN
+#define G_MISSING DOG_GYRO_MISSING
 
 // ---- drive state (UI thread writes, tx task reads) ----
 static volatile int8_t  s_thr = 0, s_steer = 0;
 static volatile uint8_t s_cmd = 0;
-static uint8_t s_speed = 70;
-static bool s_latch = false;
+static volatile uint8_t s_speed = 70;
 
 static volatile bool    s_gyro_on = false;
 static volatile bool    s_zero_req = false;
@@ -72,15 +82,28 @@ static volatile bool    s_steer_yaw = false;
 static volatile int     s_gyro_state = G_OFF;
 static volatile int8_t  s_g_pitch = 0, s_g_steer = 0;
 
-// ---- gesture state ----
+// ---- gesture queue (any thread pushes, the tx task pops) ----
+#define GQ_SIZE 8
+static uint8_t s_gq[GQ_SIZE];
+static uint8_t s_gq_head = 0, s_gq_cnt = 0;
+static portMUX_TYPE s_gq_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint8_t  s_gesture = DOG_G_NONE;
 static volatile uint8_t  s_gseq = 0;
 static volatile uint32_t s_gesture_until_ms = 0;
+
+// ---- obstacle sensor settings and state ----
+typedef struct {
+    uint8_t thresh;
+    uint8_t trip_act, trip_aud, clear_act, clear_aud;
+} sensor_cfg_t;
+static volatile sensor_cfg_t s_cfg = { DOG_SENSOR_TH_DEF, DOG_TA_SIT, DOG_AU_TONE, DOG_CA_STAND, DOG_AU_MUTE };
+static volatile bool s_tripped = false;
 
 // ---- link state (tx task writes, UI timer reads) ----
 static volatile bool    s_linked = false;
 static volatile uint8_t s_chan = 0;
 static volatile uint8_t s_dog_dist = 255;       // cm, 255 = unknown
+static volatile uint8_t s_dog_vol = 255;        // 0..100, 255 = unknown
 static volatile uint8_t s_dog_flags = 0;
 static uint8_t s_last_chan = 6;                 // survives closing the app: the next search starts here
 
@@ -91,23 +114,14 @@ static bool s_rx_new = false;
 
 static volatile bool s_open = false;
 static volatile bool s_run = false;
-static volatile bool s_toggle_req = false;      // BOOT click, consumed by the UI timer
+static volatile bool s_section_req = false;     // BOOT click, consumed by the UI timer
 static bool s_link_ok = false;                  // ESP-NOW started
 static TaskHandle_t s_task = NULL;
 static lv_timer_t *s_timer = NULL;
-static int s_page = PAGE_DRIVE;
-
-// ---- widgets ----
-#define MAX_PAGE_WIDGETS 16
-static lv_obj_t *s_drive_w[MAX_PAGE_WIDGETS];   // every widget of the drive screen, shown / hidden together
-static int s_n_drive_w = 0;
-static lv_obj_t *s_gest_page = NULL;
-static lv_obj_t *s_title_lbl, *s_mode_lbl, *s_speed_lbl, *s_read_lbl;
-static lv_obj_t *s_gyro_btn, *s_gyro_lbl;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
-// ---------------------------------------------------------------- drive logic (same as the Car app)
+// ---------------------------------------------------------------- drive helpers
 static void update_cmd(void) {
     if (s_thr > 0) s_cmd = 1;
     else if (s_thr < 0) s_cmd = 2;
@@ -117,87 +131,6 @@ static void update_cmd(void) {
 }
 
 static void stop_all(void) { s_thr = 0; s_steer = 0; update_cmd(); }
-
-static void press(int dir) {
-    int sp = s_speed;
-    if (dir == D_STOP) { stop_all(); return; }
-    if (!s_latch) {                                   // HOLD: the pressed button is the whole command
-        int tt = robot_cfg()->turn_throttle * sp / 100;
-        s_thr = 0; s_steer = 0;
-        switch (dir) {
-            case D_FWD:   s_thr = (int8_t)sp; break;
-            case D_BACK:  s_thr = (int8_t)-sp; break;
-            case D_LEFT:  s_steer = (int8_t)-sp; s_thr = (int8_t)tt; break;
-            case D_RIGHT: s_steer = (int8_t)sp;  s_thr = (int8_t)tt; break;
-        }
-    } else {                                          // LATCH: throttle and steering are separate latches
-        switch (dir) {
-            case D_FWD:   s_thr = (int8_t)sp; break;
-            case D_BACK:  s_thr = (int8_t)-sp; break;
-            case D_LEFT:  s_steer = (s_steer < 0) ? 0 : (int8_t)-sp; break;
-            case D_RIGHT: s_steer = (s_steer > 0) ? 0 : (int8_t)sp; break;
-        }
-    }
-    update_cmd();
-}
-
-static void release(int dir) {
-    if (s_latch || dir == D_STOP) return;
-    stop_all();
-}
-
-static void dir_cb(lv_event_t *e) {
-    lv_event_code_t c = lv_event_get_code(e);
-    int dir = (int)(intptr_t)lv_event_get_user_data(e);
-    if (s_gyro_on) {                                  // gyro owns the dog: only STOP is accepted, and it ends gyro mode
-        if (dir == D_STOP && c == LV_EVENT_PRESSED) { s_gyro_on = false; stop_all(); }
-        return;
-    }
-    if (c == LV_EVENT_PRESSED) press(dir);
-    else if (c == LV_EVENT_RELEASED || c == LV_EVENT_PRESS_LOST) release(dir);
-}
-
-static void mode_cb(lv_event_t *e) {
-    (void)e;
-    if (s_gyro_on) return;                            // HOLD / LATCH only matter for the touch buttons
-    s_latch = !s_latch;
-    stop_all();
-    lv_label_set_text(s_mode_lbl, s_latch ? "MODE: LATCH" : "MODE: HOLD");
-}
-
-static void speed_cb(lv_event_t *e) {
-    lv_obj_t *sl = lv_event_get_target(e);
-    s_speed = (uint8_t)lv_slider_get_value(sl);
-    lv_label_set_text_fmt(s_speed_lbl, "SPEED  %d%%", s_speed);
-    if (s_gyro_on) return;                            // the gyro recomputes throttle / steer from s_speed every loop
-    if (s_thr > 0) s_thr = (int8_t)s_speed; else if (s_thr < 0) s_thr = (int8_t)-s_speed;
-    if (s_steer > 0) s_steer = (int8_t)s_speed; else if (s_steer < 0) s_steer = (int8_t)-s_speed;
-}
-
-static void gyro_cb(lv_event_t *e) {
-    (void)e;
-    bool on = !s_gyro_on;
-    stop_all();
-    s_zero_req = false;
-    if (on) s_gyro_state = G_CALIB;                   // the task confirms / corrects this once the IMU is up
-    s_gyro_on = on;
-}
-
-static void zero_cb(lv_event_t *e) {
-    (void)e;
-    if (s_gyro_on) s_zero_req = true;
-}
-
-static void axis_cb(lv_event_t *e) {
-    (void)e;
-    s_steer_yaw = !s_steer_yaw;
-    if (s_gyro_on) { stop_all(); s_zero_req = true; } // new axis: re-centre so the dog does not lurch
-}
-
-static void bark_cb(lv_event_t *e) {
-    (void)e;
-    app_dog_send_gesture(DOG_G_BARK);
-}
 
 static int8_t clamp_deg(float v) {
     if (v > 90.f) v = 90.f;
@@ -214,12 +147,191 @@ static int axis_to_pct(float deg, float dead, float full, int speed) {
     return deg < 0.f ? -v : v;
 }
 
-// ---------------------------------------------------------------- gesture request (LVGL thread)
-void app_dog_send_gesture(uint8_t id) {
-    if (id == DOG_G_NONE || id >= DOG_G_COUNT) return;
+// ---------------------------------------------------------------- gesture queue
+static bool gq_push(uint8_t id) {
+    bool ok = false;
+    portENTER_CRITICAL(&s_gq_lock);
+    if (s_gq_cnt < GQ_SIZE) {
+        s_gq[(s_gq_head + s_gq_cnt) % GQ_SIZE] = id;
+        s_gq_cnt++;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_gq_lock);
+    return ok;
+}
+
+static bool gq_pop(uint8_t *id) {
+    bool ok = false;
+    portENTER_CRITICAL(&s_gq_lock);
+    if (s_gq_cnt > 0) {
+        *id = s_gq[s_gq_head];
+        s_gq_head = (uint8_t)((s_gq_head + 1) % GQ_SIZE);
+        s_gq_cnt--;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_gq_lock);
+    return ok;
+}
+
+static void gq_clear(void) {
+    portENTER_CRITICAL(&s_gq_lock);
+    s_gq_head = 0;
+    s_gq_cnt = 0;
+    portEXIT_CRITICAL(&s_gq_lock);
+}
+
+// tx task: start the next queued gesture once the previous one has been repeated for GESTURE_HOLD_MS.
+// A new gseq makes the dog run it; the gesture id is repeated in the control packets because the radio is lossy.
+static void gesture_dispatch(void) {
+    if ((int32_t)(now_ms() - s_gesture_until_ms) < 0) return;
+    uint8_t id;
+    if (!gq_pop(&id)) return;
     s_gesture = id;
     s_gesture_until_ms = now_ms() + GESTURE_HOLD_MS;
     s_gseq = (uint8_t)(s_gseq + 1);                   // last: the dog runs the gesture when it sees a new counter
+}
+
+bool app_dog_send_gesture(uint8_t id) {
+    if (id == DOG_G_NONE || id >= DOG_G_COUNT) return false;
+    if (!s_open || !s_linked) return false;
+    return gq_push(id);
+}
+
+// ---------------------------------------------------------------- settings stored in flash
+static void cfg_load(void) {
+    sensor_cfg_t c = { DOG_SENSOR_TH_DEF, DOG_TA_SIT, DOG_AU_TONE, DOG_CA_STAND, DOG_AU_MUTE };
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t v;
+        if (nvs_get_u8(h, "th", &v) == ESP_OK && v >= DOG_SENSOR_TH_MIN && v <= DOG_SENSOR_TH_MAX) c.thresh = v;
+        if (nvs_get_u8(h, "ta", &v) == ESP_OK && v < DOG_TA_COUNT) c.trip_act = v;
+        if (nvs_get_u8(h, "tu", &v) == ESP_OK && v < DOG_AU_COUNT) c.trip_aud = v;
+        if (nvs_get_u8(h, "ca", &v) == ESP_OK && v < DOG_CA_COUNT) c.clear_act = v;
+        if (nvs_get_u8(h, "cu", &v) == ESP_OK && v < DOG_AU_COUNT) c.clear_aud = v;
+        nvs_close(h);
+    }
+    s_cfg.thresh = c.thresh;
+    s_cfg.trip_act = c.trip_act;
+    s_cfg.trip_aud = c.trip_aud;
+    s_cfg.clear_act = c.clear_act;
+    s_cfg.clear_aud = c.clear_aud;
+}
+
+void app_dog_sensor_save(void) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "could not open NVS: sensor settings not saved");
+        return;
+    }
+    nvs_set_u8(h, "th", s_cfg.thresh);
+    nvs_set_u8(h, "ta", s_cfg.trip_act);
+    nvs_set_u8(h, "tu", s_cfg.trip_aud);
+    nvs_set_u8(h, "ca", s_cfg.clear_act);
+    nvs_set_u8(h, "cu", s_cfg.clear_aud);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void app_dog_sensor_set_threshold(uint8_t cm) {
+    if (cm < DOG_SENSOR_TH_MIN) cm = DOG_SENSOR_TH_MIN;
+    if (cm > DOG_SENSOR_TH_MAX) cm = DOG_SENSOR_TH_MAX;
+    s_cfg.thresh = cm;
+}
+
+void app_dog_sensor_cycle(int which) {
+    switch (which) {
+        case DOG_SENS_TRIP_ACT:   s_cfg.trip_act  = (uint8_t)((s_cfg.trip_act + 1) % DOG_TA_COUNT); break;
+        case DOG_SENS_TRIP_AUD:   s_cfg.trip_aud  = (uint8_t)((s_cfg.trip_aud + 1) % DOG_AU_COUNT); break;
+        case DOG_SENS_CLEAR_ACT:  s_cfg.clear_act = (uint8_t)((s_cfg.clear_act + 1) % DOG_CA_COUNT); break;
+        case DOG_SENS_CLEAR_AUD:  s_cfg.clear_aud = (uint8_t)((s_cfg.clear_aud + 1) % DOG_AU_COUNT); break;
+        default: return;
+    }
+    app_dog_sensor_save();
+}
+
+// ---------------------------------------------------------------- obstacle sensor actions (tx task)
+static void sensor_audio(uint8_t a) {
+    if (a == DOG_AU_TONE) gq_push(DOG_G_BEEP);
+    else if (a == DOG_AU_BARK) gq_push(DOG_G_BARK);
+}
+
+// True when the action drives or stops the dog, so gyro mode has to end first (the gyro would overwrite it).
+static bool sensor_takes_over(bool trip) {
+    return trip ? (s_cfg.trip_act != DOG_TA_NONE) : (s_cfg.clear_act == DOG_CA_FWD);
+}
+
+static void sensor_fire(bool trip) {
+    if (trip) {
+        ESP_LOGI(TAG, "obstacle TRIPPED: action %d, audio %d", (int)s_cfg.trip_act, (int)s_cfg.trip_aud);
+        switch (s_cfg.trip_act) {
+            case DOG_TA_SIT:  stop_all(); gq_push(DOG_G_SIT); break;
+            case DOG_TA_STOP: stop_all(); break;
+            case DOG_TA_BACK: s_steer = 0; s_thr = (int8_t)-s_speed; update_cmd(); break;
+            default: break;
+        }
+        sensor_audio(s_cfg.trip_aud);
+    } else {
+        ESP_LOGI(TAG, "obstacle CLEARED: action %d, audio %d", (int)s_cfg.clear_act, (int)s_cfg.clear_aud);
+        switch (s_cfg.clear_act) {
+            case DOG_CA_STAND: stop_all(); gq_push(DOG_G_STAND); break;
+            case DOG_CA_FWD:   s_steer = 0; s_thr = (int8_t)s_speed; update_cmd(); break;
+            default: break;
+        }
+        sensor_audio(s_cfg.clear_aud);
+    }
+}
+
+// ---------------------------------------------------------------- UI entry points (LVGL thread)
+void app_dog_stop(void) {
+    s_gyro_on = false;
+    stop_all();
+}
+
+void app_dog_set_speed(uint8_t pct) {
+    if (pct < 20) pct = 20;
+    if (pct > 100) pct = 100;
+    s_speed = pct;
+    if (s_gyro_on) return;                            // the gyro recomputes throttle / steer from s_speed every loop
+    if (s_thr > 0) s_thr = (int8_t)pct; else if (s_thr < 0) s_thr = (int8_t)-pct;
+    if (s_steer > 0) s_steer = (int8_t)pct; else if (s_steer < 0) s_steer = (int8_t)-pct;
+}
+
+void app_dog_gyro_toggle(void) {
+    bool on = !s_gyro_on;
+    stop_all();
+    s_zero_req = false;
+    if (on) s_gyro_state = G_CALIB;                   // the task confirms / corrects this once the IMU is up
+    s_gyro_on = on;
+}
+
+void app_dog_gyro_zero(void) {
+    if (s_gyro_on) s_zero_req = true;
+}
+
+void app_dog_gyro_axis_toggle(void) {
+    s_steer_yaw = !s_steer_yaw;
+    if (s_gyro_on) { stop_all(); s_zero_req = true; } // new axis: re-centre so the dog does not lurch
+}
+
+void app_dog_get_view(dog_view_t *v) {
+    v->link_ok    = s_link_ok;
+    v->linked     = s_linked;
+    v->gyro_on    = s_gyro_on;
+    v->steer_yaw  = s_steer_yaw;
+    v->tripped    = s_tripped;
+    v->chan       = s_chan;
+    v->dist       = s_dog_dist;
+    v->vol        = s_dog_vol;
+    v->flags      = s_dog_flags;
+    v->speed      = s_speed;
+    v->gyro_state = s_gyro_state;
+    v->g_pitch    = s_g_pitch;
+    v->g_steer    = s_g_steer;
+    v->th         = s_cfg.thresh;
+    v->trip_act   = s_cfg.trip_act;
+    v->trip_aud   = s_cfg.trip_aud;
+    v->clear_act  = s_cfg.clear_act;
+    v->clear_aud  = s_cfg.clear_aud;
 }
 
 // ---------------------------------------------------------------- radio
@@ -264,6 +376,8 @@ static void dog_task(void *arg) {
     uint8_t dog_mac[6] = {0};
     int hop_i = hop_index_of(s_last_chan);
     int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time();
+    bool tripped = false;                               // obstacle logic state
+    int clear_cnt = 0;
     robot_link_set_channel(HOP_ORDER[hop_i]);
     s_chan = robot_link_channel();
 
@@ -272,6 +386,7 @@ static void dog_task(void *arg) {
 
         // 1) STATUS from the dog
         dog_packet_t rp; uint8_t rmac[6]; bool have = false;
+        bool fresh = false; uint8_t f_dist = 255, f_flags = 0;
         portENTER_CRITICAL(&s_rx_lock);
         if (s_rx_new) { rp = s_rx_pkt; memcpy(rmac, s_rx_mac, 6); s_rx_new = false; have = true; }
         portEXIT_CRITICAL(&s_rx_lock);
@@ -286,7 +401,9 @@ static void dog_task(void *arg) {
             if (linked && memcmp(rmac, dog_mac, 6) == 0) {
                 last_rx = now;
                 s_dog_dist = rp.dist;
+                s_dog_vol = rp.vol;
                 s_dog_flags = rp.flags;
+                fresh = true; f_dist = rp.dist; f_flags = rp.flags;
             }
         }
 
@@ -298,8 +415,31 @@ static void dog_task(void *arg) {
             hop_i = hop_index_of(robot_link_channel());
             last_hop = now;
             s_dog_dist = 255;
+            s_dog_vol = 255;
+            s_dog_flags = 0;
+        }
+        if (!linked) {
+            tripped = false; clear_cnt = 0; s_tripped = false;
+            gq_clear();                                 // never run stale gestures after a reconnect
+            s_gesture = DOG_G_NONE;
         }
         s_linked = linked;
+
+        // 2b) obstacle sensor: only while the dog says it is armed
+        int sens_ev = 0;                                // +1 tripped, -1 cleared in this loop
+        if (fresh) {
+            if (!(f_flags & DOG_FLAG_SENSOR_ARMED)) {
+                tripped = false; clear_cnt = 0;
+            } else if (f_dist != 255 && f_dist > 0) {
+                if (f_dist < s_cfg.thresh) {
+                    clear_cnt = 0;
+                    if (!tripped) { tripped = true; sens_ev = 1; }
+                } else if (tripped && ++clear_cnt >= SENSOR_CLEAR_READINGS) {
+                    tripped = false; clear_cnt = 0; sens_ev = -1;
+                }
+            }
+            s_tripped = tripped;
+        }
 
         // 3) gyro: same algorithm as the Car app
         bool want = s_gyro_on;
@@ -374,6 +514,18 @@ static void dog_task(void *arg) {
             s_g_pitch = s_g_steer = 0;
         }
 
+        // 3b) run the obstacle action after the gyro block so it wins over the gyro in this loop
+        if (sens_ev != 0) {
+            bool trip = (sens_ev > 0);
+            if (sensor_takes_over(trip) && s_gyro_on) {
+                s_gyro_on = false;                      // end gyro mode, otherwise it walks the dog on next loop
+                if (imu_ready) { qmi8658_deinit(); imu_ready = false; }
+                s_gyro_state = G_OFF;
+                s_g_pitch = s_g_steer = 0;
+            }
+            sensor_fire(trip);
+        }
+
         // 4) searching: DISCOVER + channel hopping / linked: control packets, 20 per second
         if (!linked) {
             if (now - last_disc >= DISCOVER_EVERY_US) { send_discover(seq++); last_disc = now; }
@@ -382,9 +534,12 @@ static void dog_task(void *arg) {
                 robot_link_set_channel(HOP_ORDER[hop_i]);
                 last_hop = now;
             }
-        } else if ((tick & 1) == 0) {
-            uint8_t g = ((int32_t)(s_gesture_until_ms - now_ms()) > 0) ? s_gesture : DOG_G_NONE;
-            send_ctrl(seq++, s_thr, s_steer, s_cmd, g);
+        } else {
+            gesture_dispatch();
+            if ((tick & 1) == 0) {
+                uint8_t g = ((int32_t)(s_gesture_until_ms - now_ms()) > 0) ? s_gesture : DOG_G_NONE;
+                send_ctrl(seq++, s_thr, s_steer, s_cmd, g);
+            }
         }
         tick++;
         s_chan = robot_link_channel();
@@ -399,67 +554,22 @@ static void dog_task(void *arg) {
         }
     }
     s_linked = false;
+    s_tripped = false;
     s_task = NULL;
     vTaskDelete(NULL);
 }
 
-// ---------------------------------------------------------------- UI
-static lv_obj_t *track(lv_obj_t *o) {
-    if (s_n_drive_w < MAX_PAGE_WIDGETS) s_drive_w[s_n_drive_w++] = o;
-    return o;
-}
-
-static void set_page(int page) {
-    stop_all();                                       // never carry a held button across screens
-    if (page == PAGE_GESTURES) { s_gyro_on = false; }
-    s_page = page;
-    for (int i = 0; i < s_n_drive_w; i++) {
-        if (page == PAGE_DRIVE) lv_obj_remove_flag(s_drive_w[i], LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(s_drive_w[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    if (s_gest_page) {
-        if (page == PAGE_GESTURES) lv_obj_remove_flag(s_gest_page, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(s_gest_page, LV_OBJ_FLAG_HIDDEN);
-    }
-    lv_label_set_text(s_title_lbl, page == PAGE_GESTURES ? "GESTURES" : "DRIVE");
-    ESP_LOGI(TAG, "screen: %s", page == PAGE_GESTURES ? "gestures" : "drive");
-}
-
-static void refresh_labels(void) {
-    lv_obj_t *st = apps_status_label();
-    if (st) {
-        if (!s_link_ok) lv_label_set_text(st, "RADIO ERROR");
-        else if (!s_linked) lv_label_set_text_fmt(st, "SEARCH CH %d", (int)s_chan);
-        else if (s_dog_flags & DOG_FLAG_SAFETY_LOCK) lv_label_set_text_fmt(st, "LINKED CH %d\nOBSTACLE LOCK", (int)s_chan);
-        else if (s_dog_dist != 255) lv_label_set_text_fmt(st, "LINKED CH %d\nDIST %d cm", (int)s_chan, (int)s_dog_dist);
-        else lv_label_set_text_fmt(st, "LINKED CH %d", (int)s_chan);
-    }
-    if (s_page != PAGE_DRIVE) return;
-
-    bool on = s_gyro_on;
-    lv_label_set_text(s_gyro_lbl, on ? "GYRO: ON" : "GYRO: OFF");
-    lv_obj_set_style_bg_color(s_gyro_btn, on ? lv_color_hex(0x2E7D32) : lv_color_hex(0x2A3342), 0);
-
-    const char *axis = s_steer_yaw ? "Yaw" : "Roll";
-    if (!s_link_ok) { lv_label_set_text(s_read_lbl, "RADIO ERROR"); return; }
-    switch (s_gyro_state) {
-        case G_CALIB:   lv_label_set_text(s_read_lbl, "Hold still... calibrating"); break;
-        case G_RUN:     lv_label_set_text_fmt(s_read_lbl, "Pitch %+d  %s %+d", s_g_pitch, axis, s_g_steer); break;
-        case G_MISSING: lv_label_set_text(s_read_lbl, "IMU (QMI8658) not found"); break;
-        default:        lv_label_set_text_fmt(s_read_lbl, "Steer by %s (tap)", axis); break;
-    }
-}
-
+// ---------------------------------------------------------------- app
 static void ui_timer_cb(lv_timer_t *t) {
     (void)t;
     static unsigned div = 0;
-    if (s_toggle_req) {
-        s_toggle_req = false;
-        set_page(s_page == PAGE_DRIVE ? PAGE_GESTURES : PAGE_DRIVE);
-        refresh_labels();
+    if (s_section_req) {
+        s_section_req = false;
+        app_dog_ui_next_section();
     }
+    app_dog_ui_tick();
     if ((div++ % 3) != 0) return;
-    refresh_labels();
+    app_dog_ui_refresh();
 }
 
 static void on_close(void) {
@@ -470,39 +580,14 @@ static void on_close(void) {
     for (int i = 0; i < 40 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
     robot_link_close();
     if (s_timer) { lv_timer_delete(s_timer); s_timer = NULL; }
-    s_n_drive_w = 0;                                  // the widgets are deleted by the hub
-    s_gest_page = NULL;
-}
-
-static lv_obj_t *dpad_btn(lv_obj_t *root, int x, int y, const char *symbol, const char *text, int dir, uint32_t col) {
-    lv_obj_t *b = lv_button_create(root);
-    lv_obj_set_pos(b, x, y);
-    lv_obj_set_size(b, 120, 78);
-    lv_obj_set_style_radius(b, 22, 0);
-    lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x5B6B85), LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(b, 2, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x3B465A), 0);
-    lv_obj_set_style_shadow_width(b, 0, 0);
-    lv_obj_t *s = lv_label_create(b);
-    lv_label_set_text(s, symbol);
-    lv_obj_set_style_text_font(s, &lv_font_montserrat_32, 0);
-    lv_obj_set_style_text_color(s, lv_color_white(), 0);
-    lv_obj_align(s, LV_ALIGN_CENTER, 0, -12);
-    lv_obj_t *l = lv_label_create(b);
-    lv_label_set_text(l, text);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(l, lv_color_white(), 0);
-    lv_obj_align(l, LV_ALIGN_CENTER, 0, 20);
-    lv_obj_add_event_cb(b, dir_cb, LV_EVENT_ALL, (void *)(intptr_t)dir);
-    return track(b);
+    gq_clear();
+    app_dog_ui_close();                               // the widgets themselves are deleted by the hub
 }
 
 bool app_dog_is_open(void) { return s_open; }
 
 void app_dog_boot_click(void) {
-    if (s_open) s_toggle_req = true;
+    if (s_open) s_section_req = true;
 }
 
 void apps_open_dog(lv_event_t *e) {
@@ -514,80 +599,20 @@ void apps_open_dog(lv_event_t *e) {
     s_link_ok = (robot_link_open(ROBOT_DOG) == ESP_OK);
     if (!s_link_ok) ESP_LOGE(TAG, "ESP-NOW could not start");
     s_speed = robot_cfg()->speed;
-    s_latch = false;
     s_gyro_on = false; s_zero_req = false; s_steer_yaw = false; s_gyro_state = G_OFF;
     s_g_pitch = s_g_steer = 0;
-    s_gesture = DOG_G_NONE; s_gesture_until_ms = 0; s_gseq = 0;
-    s_linked = false; s_dog_dist = 255; s_dog_flags = 0;
-    s_toggle_req = false;
-    s_n_drive_w = 0;
+    gq_clear();
+    s_gesture = DOG_G_NONE; s_gesture_until_ms = now_ms(); s_gseq = 0;
+    s_linked = false; s_dog_dist = 255; s_dog_vol = 255; s_dog_flags = 0; s_tripped = false;
+    s_section_req = false;
+    cfg_load();
     stop_all();
     if (s_link_ok) robot_link_set_rx_cb(on_rx);
 
-    // screen name between the Back button and the link status
-    s_title_lbl = lv_label_create(root);
-    lv_label_set_text(s_title_lbl, "DRIVE");
-    lv_obj_set_style_text_font(s_title_lbl, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(s_title_lbl, lv_color_hex(0xF97316), 0);
-    lv_obj_set_pos(s_title_lbl, 154, 34);
-
-    const uint32_t k = 0x222B3A;
-    dpad_btn(root, 145,  62, LV_SYMBOL_UP,    "FORWARD",  D_FWD,   k);
-    dpad_btn(root,  15, 144, LV_SYMBOL_LEFT,  "LEFT",     D_LEFT,  k);
-    dpad_btn(root, 145, 144, LV_SYMBOL_STOP,  "STOP",     D_STOP,  0x4B5563);
-    dpad_btn(root, 275, 144, LV_SYMBOL_RIGHT, "RIGHT",    D_RIGHT, k);
-    dpad_btn(root, 145, 226, LV_SYMBOL_DOWN,  "BACKWARD", D_BACK,  k);
-
-    s_speed_lbl = track(lv_label_create(root));
-    lv_label_set_text_fmt(s_speed_lbl, "SPEED  %d%%", s_speed);
-    lv_obj_set_style_text_font(s_speed_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_speed_lbl, lv_color_hex(0x9AA5B8), 0);
-    lv_obj_set_pos(s_speed_lbl, 20, 312);
-
-    // gyro readout (tap = switch the steering axis ROLL <-> YAW)
-    s_read_lbl = track(lv_label_create(root));
-    lv_label_set_text(s_read_lbl, "Steer by Roll (tap)");
-    lv_obj_set_style_text_font(s_read_lbl, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_read_lbl, lv_color_hex(0x7DD3FC), 0);
-    lv_obj_set_width(s_read_lbl, 240);
-    lv_obj_set_style_text_align(s_read_lbl, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_pos(s_read_lbl, 150, 312);
-    lv_obj_add_flag(s_read_lbl, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(s_read_lbl, 14);
-    lv_obj_add_event_cb(s_read_lbl, axis_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *sl = track(lv_slider_create(root));
-    lv_obj_set_pos(sl, 24, 342);
-    lv_obj_set_size(sl, 362, 18);
-    lv_slider_set_range(sl, 20, 100);
-    lv_slider_set_value(sl, s_speed, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(sl, lv_color_hex(0x2A3342), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(sl, lv_color_hex(0xF97316), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(sl, lv_color_white(), LV_PART_KNOB);
-    lv_obj_set_style_pad_all(sl, 6, LV_PART_KNOB);
-    lv_obj_add_event_cb(sl, speed_cb, LV_EVENT_VALUE_CHANGED, NULL);
-
-    lv_obj_t *bb = track(apps_button(root, 15, 374, 200, 56, lv_color_hex(0xEF6C00), "BARK", &lv_font_montserrat_20));
-    lv_obj_add_event_cb(bb, bark_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *mb = track(apps_button(root, 225, 374, 170, 56, lv_color_hex(0x2A3342), "", &lv_font_montserrat_14));
-    s_mode_lbl = lv_obj_get_child(mb, 0);
-    lv_label_set_text(s_mode_lbl, "MODE: HOLD");
-    lv_obj_add_event_cb(mb, mode_cb, LV_EVENT_CLICKED, NULL);
-
-    s_gyro_btn = track(apps_button(root, 15, 438, 200, 56, lv_color_hex(0x2A3342), "GYRO: OFF", &lv_font_montserrat_20));
-    s_gyro_lbl = lv_obj_get_child(s_gyro_btn, 0);
-    lv_obj_add_event_cb(s_gyro_btn, gyro_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *zb = track(apps_button(root, 225, 438, 170, 56, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_20));
-    lv_obj_add_event_cb(zb, zero_cb, LV_EVENT_CLICKED, NULL);
-
-    s_gest_page = app_dog_gestures_create(root);
-    s_page = PAGE_DRIVE;
-    set_page(PAGE_DRIVE);
+    app_dog_ui_create(root);
 
     s_run = s_link_ok;
-    if (s_link_ok) xTaskCreate(dog_task, "dog_tx", 4608, NULL, 5, &s_task);
+    if (s_link_ok) xTaskCreate(dog_task, "dog_tx", 5120, NULL, 5, &s_task);
     s_timer = lv_timer_create(ui_timer_cb, UI_TICK_MS, NULL);
-    refresh_labels();
+    app_dog_ui_refresh();
 }

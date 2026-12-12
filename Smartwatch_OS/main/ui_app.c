@@ -671,6 +671,7 @@ static void tile_click_cb(lv_event_t * e) {
 static void tv_value_changed_cb(lv_event_t * e) {
     (void)e;
     lv_obj_t * act = lv_tileview_get_tile_active(tv);
+    phone_link_status_changed();            // phone app: which screen is showing
     if (act == tile_camera) {
         if (s_tools_open) {
             s_tools_open = false;
@@ -1635,3 +1636,94 @@ void build_ui(void) {
     xTaskCreate(watchface_boot_task, "wf_boot", 8192, NULL, 2, NULL);
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Remote control from the phone app (phone_link.c): open an app, go back / home, read which screen is showing,
+// screen-off timeout. Everything takes the LVGL lock itself (recursive), so it may be called from the control task.
+// ---------------------------------------------------------------------------------------------------------------------
+static char s_app_name[12] = "";
+
+void ui_app_name_set(const char * name) {
+    snprintf(s_app_name, sizeof(s_app_name), "%s", name ? name : "");
+}
+
+const char * ui_current_app(void) {
+    static const char * cache = "home";
+    if (apps_active()) {
+        cache = s_app_name[0] ? s_app_name : "app";
+        return cache;
+    }
+    if (!tv) return cache;
+    if (bsp_display_lock(150)) {
+        lv_obj_t * act = lv_tileview_get_tile_active(tv);
+        if (ap_overlay)                cache = "ap";
+        else if (act == tile_clock)    cache = "clock";
+        else if (act == tile_settings) cache = "settings";
+        else if (act == tile_camera)   cache = "camera";
+        else if (act == tile_tools)    cache = "files";
+        else                           cache = "home";
+        bsp_display_unlock();
+    }
+    return cache;
+}
+
+bool ui_remote_open(const char * name) {
+    if (!name || !name[0] || !tv) return false;
+    if (!bsp_display_lock(2000)) return false;
+
+    ui_brightness_screen_hide();
+    apps_back();                                   // an overlay app is open: close it first
+    if (ap_overlay) { lv_obj_delete(ap_overlay); ap_overlay = NULL; }
+    trigger_return_home();                         // leaves camera / files, back on the launcher tile
+
+    bool ok = true;
+    bool is_app = false;
+    if (!strcmp(name, "home")) {
+        /* already there */
+    } else if (!strcmp(name, "clock"))    action_open_clock(NULL);
+    else if (!strcmp(name, "settings"))   action_open_settings(NULL);
+    else if (!strcmp(name, "camera"))     action_camera(NULL);
+    else if (!strcmp(name, "files"))      action_tools(NULL);
+    else if (!strcmp(name, "recorder"))   { apps_open_recorder(NULL); is_app = true; }
+    else if (!strcmp(name, "hand"))       { apps_open_hand(NULL);     is_app = true; }
+    else if (!strcmp(name, "car"))        { apps_open_car(NULL);      is_app = true; }
+    else if (!strcmp(name, "servo"))      { apps_open_servo(NULL);    is_app = true; }
+    else if (!strcmp(name, "notify"))     { apps_open_notify(NULL);   is_app = true; }
+    else if (!strcmp(name, "dog"))        { apps_open_dog(NULL);      is_app = true; }
+    else ok = false;
+
+    if (is_app) {
+        if (apps_active()) ui_app_name_set(name);
+        else ok = false;
+    }
+    bsp_display_unlock();
+    phone_link_status_changed();
+    return ok;
+}
+
+void ui_remote_back(void) {
+    ui_navigate_back();
+    phone_link_status_changed();
+}
+
+int ui_screen_timeout_get(void) { return SCREEN_TIMEOUTS_S[s_timeout_idx]; }
+
+bool ui_screen_timeout_set(int seconds) {
+    for (uint8_t i = 0; i < N_SCREEN_TIMEOUTS; i++) {
+        if (SCREEN_TIMEOUTS_S[i] == seconds) {
+            s_timeout_idx = i;
+            save_screen_timeout();
+            if (bsp_display_lock(500)) { timeout_label_refresh(); bsp_display_unlock(); }
+            return true;
+        }
+    }
+    return false;
+}
+
+void ui_settings_refresh(void) {
+    if (!bsp_display_lock(500)) return;
+    if (btn_wifi_toggle && lbl_wifi_toggle) update_wifi_toggle_button_ui();
+    if (btn_psave && lbl_psave) update_psave_button_ui();
+    timeout_label_refresh();
+    bsp_display_unlock();
+}

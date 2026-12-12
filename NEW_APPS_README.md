@@ -49,10 +49,9 @@ Power button / Back button closes the open app.
 
 ## Dog
 Home screen icon **Dog** (scroll down, last row, right; the icon is `cobot.svg`). Controls the robot dog directly over ESP-NOW, no router.
-* **Drive screen**: same layout as Car: FORWARD / LEFT / STOP / RIGHT / BACKWARD, SPEED slider, MODE: HOLD / LATCH, GYRO / ZERO
-  (tap the readout line to steer by roll or yaw). **BARK** takes the place of LIGHTS. Letting go / STOP ends the walk with a stand pose.
-* **Gesture screen**: stand, sit, relax, crawl, leap, step fwd / back, four waves, two stretches, bark, beep, volume -/+, obstacle sensor on/off.
-* **BOOT button, one click** switches between the two screens (the volume is not changed while the Dog app is open).
+* **One scrolling screen** (swipe up / down): MOTION (STOP, Stand, Sit, Crawl, Leap, Stretch Dn / Bk, Step Fwd / Bwd), TRICKS (waves, Relax), SOUND (Bark, Test Beep, Vol - / +), OBSTACLE SENSOR, SPEED AND GYRO (speed slider, GYRO on / off, ZERO; tap the readout line to steer by roll or yaw).
+* **Obstacle sensor**: ENABLED / DISABLED switches the dog's sensor. The live distance is shown with the threshold slider (5..100 cm). While armed, a reading below the threshold trips: the TRIPPED ACTION (Sit / Stop / Walk Back / None) and TRIPPED AUDIO (Test Tone / Dog Bark / Mute) run once; two readings at or above it clear: CLEARED ACTION (Stand Up / Walk Fwd / None) and CLEARED AUDIO run once. Tap a setting to step to the next choice. The watch does this logic (like the web app); settings are kept in flash. The dog's own built-in halt keeps the threshold stored in the dog.
+* **BOOT button, one click** jumps to the next section (the volume is not changed while the Dog app is open).
 * **Link**: automatic. The header shows `SEARCH CH n`, then `LINKED CH n` and the distance from the dog's ultrasonic sensor.
   The watch tries channels 6 (the dog's own access point), 1, 11, then the rest. If the dog joins your router the channel
   changes and the watch finds it again by itself. Optional `dog_mac=` in `/sdcard/robot.cfg`; normally leave it out.

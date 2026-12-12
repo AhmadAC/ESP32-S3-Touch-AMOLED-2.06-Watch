@@ -22,4 +22,11 @@ bool phone_link_bt_enabled(void);
 void phone_link_bt_set(bool on);
 bool phone_link_bt_busy(void);
 
+// Bluetooth battery saver (phone app switch, saved in NVS, default ON). While a phone is connected and nothing is going on the
+// watch asks the iPhone for a slow connection interval (see phone_link.c) and, with nobody connected, advertises slowly after the
+// first 30 s. Any phone command / transfer / notification switches back to the fast interval for a few seconds.
+bool phone_link_eco_enabled(void);
+void phone_link_eco_set(bool on);
+void phone_link_wake(void);            // the screen was switched on: advertise fast again for a while (no phone connected)
+
 #endif

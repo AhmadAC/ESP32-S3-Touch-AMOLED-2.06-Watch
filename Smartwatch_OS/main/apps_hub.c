@@ -1,6 +1,8 @@
 // File: Smartwatch_OS/main/apps_hub.c
 #include "apps_hub.h"
 #include "robot_link.h"
+#include "ui_app.h"
+#include "phone_link.h"
 #include "esp_log.h"
 
 #define SCR_W 410
@@ -43,6 +45,8 @@ void apps_close(void) {
     s_status = NULL;
     s_on_close = NULL;
     s_keep_awake = false;
+    ui_app_name_set(NULL);
+    phone_link_status_changed();        // phone app: "app" is back to home
     if (cb) cb();                       // the app stops its timers / tasks; it must not touch widgets afterwards
     lv_obj_delete_async(root);
     // the panel driver sometimes drops a flush after a full-screen change: repaint twice
@@ -83,6 +87,7 @@ lv_obj_t *apps_begin(const char *title, lv_color_t accent, void (*on_close)(void
     lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
     s_on_close = on_close;
     s_keep_awake = keep_awake;
+    phone_link_status_changed();        // phone app: an app is open now (name stays "app" unless the phone opened it)
 
     // The panel corner is rounded and the touch controller is weakest at the edge, so the button sits well
     // inside the corner and has an invisible extra 10 px of touch area around it.

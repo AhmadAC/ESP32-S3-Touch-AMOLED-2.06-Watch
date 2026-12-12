@@ -32,4 +32,13 @@ bool ui_brightness_screen_active(void);
 void ui_charge_screen_show(bool on);  // "screen off" while a charger is attached: charge arc + percentage (touch is disabled)
 bool ui_charge_screen_active(void);
 
+// Phone-app remote control (phone_link.c). All of them take the LVGL lock themselves; call from a normal task, not the LVGL task.
+bool        ui_remote_open(const char *name);   // "home" "clock" "settings" "camera" "files" "recorder" "hand" "car" "servo" "notify" "dog"
+void        ui_remote_back(void);               // same as one POWER click: one level back
+const char *ui_current_app(void);               // "home" "clock" "settings" "camera" "files" "ap" or an app name ("app" = opened by touch)
+void        ui_app_name_set(const char *name);  // apps_hub.c clears it when an app closes
+int         ui_screen_timeout_get(void);        // seconds, 0 = never
+bool        ui_screen_timeout_set(int seconds); // 15 / 30 / 60 / 300 / 0
+void        ui_settings_refresh(void);          // redraw the Settings switches after the phone changed Wi-Fi / power saving
+
 #endif // UI_APP_H

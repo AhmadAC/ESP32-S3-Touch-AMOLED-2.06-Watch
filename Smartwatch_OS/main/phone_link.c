@@ -10,6 +10,8 @@
 #include "ancs_proto.h"
 #include "beeper.h"
 #include "hardware_button.h"
+#include "volume.h"
+#include "low_power.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +23,7 @@
 #include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -64,6 +67,25 @@ static void save_bt_pref(bool on) {
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "bt_en", on ? 1 : 0); nvs_commit(h); nvs_close(h); }
 }
 
+// Bluetooth battery saver ("ble_eco", default ON): slow connection interval while idle, slow advertising when nobody is connected.
+static volatile int s_eco = -1;                          // -1 = not read from NVS yet
+bool phone_link_eco_enabled(void) {
+    if (s_eco < 0) {
+        nvs_handle_t h; uint8_t v = 1;
+        if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) { nvs_get_u8(h, "ble_eco", &v); nvs_close(h); }
+        s_eco = v ? 1 : 0;
+    }
+    return s_eco == 1;
+}
+static void conn_retune(void);                           // re-evaluate connection parameters / advertising after a change
+void phone_link_eco_set(bool on) {
+    s_eco = on ? 1 : 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) { nvs_set_u8(h, "ble_eco", on ? 1 : 0); nvs_commit(h); nvs_close(h); }
+    ESP_LOGI(TAG, "Bluetooth battery saver %s", on ? "ON" : "OFF");
+    conn_retune();
+}
+
 static void load_or_create_key(void) {
     nvs_handle_t h;
     size_t n = sizeof(s_key);
@@ -77,7 +99,20 @@ static void load_or_create_key(void) {
     nvs_close(h);
 }
 
-static int build_status(char *out, size_t max, bool with_key) {
+static void add_ctl_fields(cJSON *j) {
+    cJSON_AddBoolToObject(j, "scr", is_screen_on);                     // watch screen on
+    cJSON_AddStringToObject(j, "app", ui_current_app());               // home clock settings camera files ap recorder hand car servo notify dog app
+    cJSON_AddNumberToObject(j, "vol", volume_get());
+    cJSON_AddBoolToObject(j, "mute", volume_is_muted());
+    cJSON_AddBoolToObject(j, "ps", power_saving_enabled());            // power saving (low-power mode when idle)
+    cJSON_AddNumberToObject(j, "to", ui_screen_timeout_get());         // screen-off time-out, seconds (0 = never)
+    cJSON_AddBoolToObject(j, "wen", is_wifi_enabled());                // Wi-Fi radio switched on
+    cJSON_AddBoolToObject(j, "bo", beeper_overlay_enabled());          // "Beeping screen" switch
+    cJSON_AddBoolToObject(j, "eco", phone_link_eco_enabled());         // Bluetooth battery saver
+}
+
+// full = false: the compact set that goes into BLE notifications (must stay under the ATT MTU, iOS gives ~180 bytes).
+static int build_status(char *out, size_t max, bool with_key, bool full) {
     char ssid[33] = "", ip[16] = "";
     const char *mode = "off";
     wifi_app_link_info(ssid, sizeof(ssid), ip, sizeof(ip), &mode);
@@ -95,6 +130,7 @@ static int build_status(char *out, size_t max, bool with_key) {
     cJSON_AddNumberToObject(j, "br", brightness_get());                // screen brightness, percent
     cJSON_AddBoolToObject(j, "beep", beeper_active());                 // find-my-watch alarm is sounding
     cJSON_AddBoolToObject(j, "chg_scr", charge_screen_enabled());      // charging screen switch
+    if (full) add_ctl_fields(j);
     if (with_key) cJSON_AddStringToObject(j, "key", s_key);
     char *s = cJSON_PrintUnformatted(j);
     int n = s ? snprintf(out, max, "%s", s) : 0;
@@ -104,6 +140,7 @@ static int build_status(char *out, size_t max, bool with_key) {
 
 static void ble_notify_status(void);
 static void ble_adv_pause(bool pause);
+static void pl_fast(uint32_t ms);          // phone is active: use the fast BLE connection interval for ms
 
 // --- activity tracking: drives low-power gating, Wi-Fi power save and the idle hotspot shutdown ---
 static volatile uint32_t s_act_ms = 0;
@@ -179,6 +216,111 @@ static void clock_reload_ble_task(void *arg) {
     vTaskDelete(NULL);
 }
 
+// ---------------------------------------------------------------- remote control worker
+// Screen / app / volume / Wi-Fi commands touch LVGL, NVS and the radio: they must not run on the NimBLE host task or the HTTP task.
+// They are queued here and executed by one small task, which also pushes the watch state ("CTL:{...}") to the phone afterwards.
+typedef enum { CTL_PUSH, CTL_SCREEN, CTL_APP, CTL_BACK, CTL_VOLUME, CTL_MUTE, CTL_WIFI, CTL_TIMEOUT, CTL_PSAVE, CTL_REBOOT } ctl_op_t;
+typedef struct { uint8_t op; int32_t arg; char name[12]; } ctl_msg_t;
+static QueueHandle_t s_ctl_q = NULL;
+
+static bool ctl_post(ctl_op_t op, int32_t arg, const char *name) {
+    if (!s_ctl_q) return false;
+    ctl_msg_t m; memset(&m, 0, sizeof(m));
+    m.op = (uint8_t)op; m.arg = arg;
+    if (name) snprintf(m.name, sizeof(m.name), "%s", name);
+    return xQueueSend(s_ctl_q, &m, 0) == pdTRUE;
+}
+
+static void send_ctl_line(void) {
+    cJSON *j = cJSON_CreateObject();
+    if (!j) return;
+    add_ctl_fields(j);
+    char *s = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    if (!s) return;
+    char line[200];
+    int n = snprintf(line, sizeof(line), "CTL:%s\n", s);
+    free(s);
+    if (n > 0 && n < (int)sizeof(line)) ble_send_dat((const uint8_t *)line, (size_t)n);
+}
+
+static void ctl_task(void *arg) {
+    (void)arg;
+    ctl_msg_t m;
+    int64_t push_at = 0;                                   // µs; 0 = nothing to push
+    for (;;) {
+        TickType_t wait = portMAX_DELAY;
+        if (push_at) {
+            int64_t left = push_at - esp_timer_get_time();
+            wait = left <= 0 ? 0 : pdMS_TO_TICKS((left + 999) / 1000);
+        }
+        if (xQueueReceive(s_ctl_q, &m, wait) == pdTRUE) {
+            switch ((ctl_op_t)m.op) {
+            case CTL_SCREEN:
+                screen_set_on(m.arg != 0);
+                if (m.arg) ui_user_activity();
+                break;
+            case CTL_APP:
+                if (!is_screen_on) screen_set_on(true);    // wakes the panel and leaves low-power mode
+                if (!ui_remote_open(m.name)) {
+                    char e[48]; snprintf(e, sizeof(e), "Cannot open %s", m.name);
+                    ble_send_dat_line("ERR", "app", false, e);
+                }
+                ui_user_activity();
+                break;
+            case CTL_BACK:
+                if (!is_screen_on) screen_set_on(true);
+                else ui_remote_back();
+                ui_user_activity();
+                break;
+            case CTL_VOLUME:
+                volume_set((int)m.arg);
+                ui_notify_volume_changed();
+                break;
+            case CTL_MUTE:
+                if (volume_is_muted() != (m.arg != 0)) volume_toggle_mute();
+                ui_notify_volume_changed();
+                break;
+            case CTL_WIFI:
+                if (is_wifi_enabled() != (m.arg != 0)) toggle_wifi();
+                ui_settings_refresh();
+                break;
+            case CTL_TIMEOUT:
+                ui_screen_timeout_set((int)m.arg);
+                break;
+            case CTL_PSAVE:
+                power_saving_set(m.arg != 0);
+                ui_settings_refresh();
+                break;
+            case CTL_REBOOT:
+                vTaskDelay(pdMS_TO_TICKS(400));
+                esp_restart();
+                break;
+            case CTL_PUSH:
+            default:
+                break;
+            }
+            push_at = esp_timer_get_time() + 200 * 1000;   // coalesce bursts: one state push 200 ms after the last change
+        } else if (push_at) {
+            push_at = 0;
+            ble_notify_status();
+            send_ctl_line();
+        }
+    }
+}
+
+// Anything on the watch that the phone shows changed (screen, app, beep, ...). Safe to call from any task, including LVGL.
+void phone_link_status_changed(void) {
+    if (!ctl_post(CTL_PUSH, 0, NULL)) ble_notify_status();
+}
+
+static bool json_flag(const cJSON *j, const char *key, bool *out) {
+    const cJSON *v = cJSON_GetObjectItem(j, key);
+    if (cJSON_IsBool(v))   { *out = cJSON_IsTrue(v); return true; }
+    if (cJSON_IsNumber(v)) { *out = v->valuedouble != 0; return true; }
+    return false;
+}
+
 static bool exec_command(const char *buf, size_t len, bool from_ble) {
     cJSON *j = cJSON_ParseWithLength(buf, len);
     if (!j) { ESP_LOGW(TAG, "bad json"); return false; }
@@ -215,6 +357,44 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
         } else if (!strcmp(cmd, "beep_stop")) {
             beeper_stop();
             ok = true;
+        } else if (!strcmp(cmd, "beep_screen")) {
+            // {"cmd":"beep_screen","on":true|false}: show (default) or skip the red "Beeping..." screen while the watch beeps
+            bool on;
+            if (json_flag(j, "on", &on)) { beeper_overlay_set(on); ok = true; }
+        } else if (!strcmp(cmd, "screen")) {
+            // {"cmd":"screen","on":true|false}: watch display on / off (same as the POWER button)
+            bool on;
+            if (json_flag(j, "on", &on)) ok = ctl_post(CTL_SCREEN, on ? 1 : 0, NULL);
+        } else if (!strcmp(cmd, "app")) {
+            // {"cmd":"app","name":"camera"}: open a screen / app (wakes the display). Names: home clock settings camera files
+            // recorder hand car servo notify dog. "home" closes whatever is open.
+            const cJSON *n = cJSON_GetObjectItem(j, "name");
+            if (cJSON_IsString(n) && n->valuestring[0] && strlen(n->valuestring) < 12) ok = ctl_post(CTL_APP, 0, n->valuestring);
+        } else if (!strcmp(cmd, "home")) {
+            ok = ctl_post(CTL_APP, 0, "home");
+        } else if (!strcmp(cmd, "back")) {
+            ok = ctl_post(CTL_BACK, 0, NULL);
+        } else if (!strcmp(cmd, "volume")) {
+            const cJSON *v = cJSON_GetObjectItem(j, "value");   // 0-100 %
+            if (cJSON_IsNumber(v)) ok = ctl_post(CTL_VOLUME, (int32_t)lround(v->valuedouble), NULL);
+        } else if (!strcmp(cmd, "mute")) {
+            bool on;
+            if (json_flag(j, "on", &on)) ok = ctl_post(CTL_MUTE, on ? 1 : 0, NULL);
+        } else if (!strcmp(cmd, "wifi_power")) {
+            // Wi-Fi radio on / off (the same switch as Settings on the watch). Credentials stay "wifi".
+            bool on;
+            if (json_flag(j, "on", &on)) ok = ctl_post(CTL_WIFI, on ? 1 : 0, NULL);
+        } else if (!strcmp(cmd, "power_save")) {
+            bool on;
+            if (json_flag(j, "on", &on)) ok = ctl_post(CTL_PSAVE, on ? 1 : 0, NULL);
+        } else if (!strcmp(cmd, "screen_timeout")) {
+            const cJSON *v = cJSON_GetObjectItem(j, "seconds");  // 15 30 60 300 0 (never)
+            if (cJSON_IsNumber(v)) ok = ctl_post(CTL_TIMEOUT, (int32_t)v->valuedouble, NULL);
+        } else if (!strcmp(cmd, "ble_eco")) {
+            bool on;
+            if (json_flag(j, "on", &on)) { phone_link_eco_set(on); ok = true; }
+        } else if (!strcmp(cmd, "reboot")) {
+            ok = ctl_post(CTL_REBOOT, 0, NULL);
         } else if (!strcmp(cmd, "charge_screen")) {
             // {"cmd":"charge_screen","on":true|false}: show the charge arc when the screen is "off" on a charger (default on)
             const cJSON *on = cJSON_GetObjectItem(j, "on");
@@ -343,8 +523,8 @@ static esp_err_t h_options(httpd_req_t *r) {
 static esp_err_t h_status(httpd_req_t *r) {
     cors(r);
     if (!authorised(r)) { httpd_resp_set_status(r, "401 Unauthorized"); return httpd_resp_sendstr(r, "{\"error\":\"locked\"}"); }
-    char out[320];
-    build_status(out, sizeof(out), false);
+    char out[512];
+    build_status(out, sizeof(out), false, true);
     httpd_resp_set_type(r, "application/json");
     return httpd_resp_sendstr(r, out);
 }
@@ -682,6 +862,11 @@ static volatile bool s_ble_stopping = false;
 
 static int gap_cb(struct ble_gap_event *ev, void *arg);
 
+// Battery saver, advertising: 100-200 ms for the first 30 s (quick reconnect), then ~1 s (Apple's recommended slow interval for
+// accessories; a bonded iPhone still reconnects within a second or two). Waking the screen switches back to fast.
+#define ADV_FAST_MS 30000
+static bool s_adv_slow = false;
+
 static void advertise(void) {
     if (s_ble_stopping) return;
     // Advertising packet: flags + "List of 128-bit Service Solicitation UUIDs" (AD type 0x15) = the ANCS service.
@@ -701,9 +886,68 @@ static void advertise(void) {
     if (rc) { ESP_LOGE(TAG, "scan response rc=%d", rc); return; }
     struct ble_gap_adv_params p; memset(&p, 0, sizeof(p));
     p.conn_mode = BLE_GAP_CONN_MODE_UND; p.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    p.itvl_min = BLE_GAP_ADV_ITVL_MS(100); p.itvl_max = BLE_GAP_ADV_ITVL_MS(200);
-    rc = ble_gap_adv_start(s_addr_type, NULL, BLE_HS_FOREVER, &p, gap_cb, NULL);
+    int32_t dur = BLE_HS_FOREVER;
+    bool eco = phone_link_eco_enabled();
+    if (eco && s_adv_slow) {
+        p.itvl_min = BLE_GAP_ADV_ITVL_MS(1022); p.itvl_max = BLE_GAP_ADV_ITVL_MS(1285);
+    } else {
+        p.itvl_min = BLE_GAP_ADV_ITVL_MS(100); p.itvl_max = BLE_GAP_ADV_ITVL_MS(200);
+        if (eco) dur = ADV_FAST_MS;                      // then BLE_GAP_EVENT_ADV_COMPLETE -> slow advertising
+    }
+    rc = ble_gap_adv_start(s_addr_type, NULL, dur, &p, gap_cb, NULL);
     if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "adv start rc=%d", rc);
+}
+
+// Battery saver, connection interval. FAST: 30-45 ms (commands, file transfer, ANCS discovery). ECO: 200-230 ms with slave latency 2
+// (the watch may skip two events when it has nothing to send; an iPhone notification still arrives within ~0.7 s).
+// Values follow Apple's accessory rules: max interval x (latency+1) <= 2 s, min + 15 ms <= max, timeout 2..6 s and > 3x max x (latency+1).
+static uint8_t s_conn_mode = 0;                   // 0 = unknown (iPhone's own choice), 1 = fast, 2 = eco
+static uint32_t s_fast_until_ms = 0;
+static esp_timer_handle_t s_eco_timer = NULL;
+
+static void conn_apply(bool fast) {
+    if (s_phone_conn == BLE_HS_CONN_HANDLE_NONE || !s_synced) return;
+    uint8_t want = fast ? 1 : 2;
+    if (want == s_conn_mode) return;
+    struct ble_gap_upd_params up; memset(&up, 0, sizeof(up));
+    if (fast) { up.itvl_min = 24;  up.itvl_max = 36;  up.latency = 0; up.supervision_timeout = 400; }
+    else      { up.itvl_min = 160; up.itvl_max = 184; up.latency = 2; up.supervision_timeout = 600; }
+    int rc = ble_gap_update_params(s_phone_conn, &up);
+    if (rc == 0) { s_conn_mode = want; ESP_LOGI(TAG, "BLE connection: %s interval requested", fast ? "fast" : "slow (battery saver)"); }
+    else ESP_LOGW(TAG, "connection update rc=%d", rc);
+}
+
+static void eco_timer_cb(void *arg) {
+    (void)arg;
+    int32_t left = (int32_t)(s_fast_until_ms - pl_now_ms());
+    if (left > 0) { esp_timer_start_once(s_eco_timer, (uint64_t)left * 1000ULL + 1000ULL); return; }   // activity extended the window
+    if (phone_link_eco_enabled()) conn_apply(false);
+}
+
+static void pl_fast(uint32_t ms) {
+    if (s_phone_conn == BLE_HS_CONN_HANDLE_NONE) return;
+    uint32_t until = pl_now_ms() + ms;
+    if ((int32_t)(until - s_fast_until_ms) > 0) s_fast_until_ms = until;
+    conn_apply(true);
+    if (phone_link_eco_enabled() && s_eco_timer && !esp_timer_is_active(s_eco_timer))
+        esp_timer_start_once(s_eco_timer, (uint64_t)ms * 1000ULL + 1000ULL);
+}
+
+static void conn_retune(void) {
+    if (!phone_link_eco_enabled()) {
+        conn_apply(true);                                              // saver off: stay fast
+        if (s_synced && s_phone_conn == BLE_HS_CONN_HANDLE_NONE && s_adv_slow) { ble_gap_adv_stop(); s_adv_slow = false; advertise(); }
+    } else {
+        pl_fast(3000);                                                 // back to slow after 3 s
+    }
+}
+
+void phone_link_wake(void) {
+    if (s_synced && !s_ble_stopping && s_phone_conn == BLE_HS_CONN_HANDLE_NONE && s_adv_slow) {
+        ble_gap_adv_stop();
+        s_adv_slow = false;
+        advertise();                                                   // fast again for ADV_FAST_MS
+    }
 }
 
 static int gap_cb(struct ble_gap_event *ev, void *arg) {
@@ -714,6 +958,8 @@ static int gap_cb(struct ble_gap_event *ev, void *arg) {
         ESP_LOGI(TAG, "phone %s (status %d)", ev->connect.status == 0 ? "connected" : "failed", ev->connect.status);
         if (ev->connect.status == 0) {
             s_phone_conn = ev->connect.conn_handle;
+            s_conn_mode = 0;
+            pl_fast(20000);                  // pairing + ANCS discovery are many small round trips: keep them quick, then go slow
         } else {
             s_phone_conn = BLE_HS_CONN_HANDLE_NONE;
             advertise();
@@ -722,14 +968,21 @@ static int gap_cb(struct ble_gap_event *ev, void *arg) {
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "phone disconnected (reason %d)", ev->disconnect.reason);
         s_phone_conn = BLE_HS_CONN_HANDLE_NONE;
+        s_conn_mode = 0;
         pl_sd_ble_get_abort();
         pl_sd_up_abort();
+        s_adv_slow = false;                  // a phone just left: fast advertising again for a while
         advertise();
         return 0;
     case BLE_GAP_EVENT_ADV_COMPLETE:
+        s_adv_slow = true;                   // nobody connected for ADV_FAST_MS: advertise slowly
         advertise();
         return 0;
+    case BLE_GAP_EVENT_NOTIFY_RX:
+        pl_fast(5000);                       // iPhone notification (ANCS): fetching its text is a few round trips
+        return 0;
     case BLE_GAP_EVENT_SUBSCRIBE:
+        pl_fast(10000);                      // the phone app just opened
         if (ev->subscribe.attr_handle == s_sta_handle) ble_notify_status();
         return 0;
     case BLE_GAP_EVENT_ENC_CHANGE:
@@ -759,15 +1012,17 @@ static int chr_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
         return BLE_ATT_ERR_UNLIKELY;
     }
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-        char out[320];
-        bool with_key = (conn != BLE_HS_CONN_HANDLE_NONE);
-        int n = build_status(out, sizeof(out), with_key);
+        char out[512];
+        // A read comes from a real connection (key + full state); a notification is built with conn == NONE: compact, no key.
+        bool is_read = (conn != BLE_HS_CONN_HANDLE_NONE);
+        int n = build_status(out, sizeof(out), is_read, is_read);
         return os_mbuf_append(ctxt->om, out, n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
         if (len == 0 || len > 512) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         pl_touch();
+        pl_fast(10000);                      // phone app is talking to the watch (command / BLE file transfer)
         uint8_t buf[513];
         if (ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf) - 1, &len) != 0) return BLE_ATT_ERR_UNLIKELY;
         if (buf[0] == 0x02 && len > 5) {
@@ -819,10 +1074,11 @@ static void ble_send_dat(const uint8_t *data, size_t len) {
 static void on_sync(void) {
     if (ble_hs_util_ensure_addr(0) != 0 || ble_hs_id_infer_auto(0, &s_addr_type) != 0) { ESP_LOGE(TAG, "no BLE address"); return; }
     s_synced = true;
+    s_adv_slow = false;
     advertise();
     ESP_LOGI(TAG, "BLE advertising as EspWatch");
 }
-static void on_reset(int reason) { s_synced = false; s_phone_conn = BLE_HS_CONN_HANDLE_NONE; ESP_LOGW(TAG, "host reset %d", reason); }
+static void on_reset(int reason) { s_synced = false; s_phone_conn = BLE_HS_CONN_HANDLE_NONE; s_conn_mode = 0; ESP_LOGW(TAG, "host reset %d", reason); }
 static void host_task(void *p) { (void)p; nimble_port_run(); nimble_port_freertos_deinit(); }
 
 static bool ble_start(void) {
@@ -883,6 +1139,9 @@ static void ble_send_dat(const uint8_t *data, size_t len) { (void)data; (void)le
 static bool ble_start(void) { ESP_LOGW(TAG, "NimBLE peripheral role not enabled in sdkconfig: Bluetooth link disabled"); return false; }
 static void ble_stop(void) {}
 bool phone_link_ble_up(void) { return false; }
+static void pl_fast(uint32_t ms) { (void)ms; }
+static void conn_retune(void) {}
+void phone_link_wake(void) {}
 #endif
 
 static void ip_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
@@ -948,6 +1207,11 @@ void phone_link_start(void) {
         if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_periodic(t, 30ULL * 1000000ULL);
     }
     load_or_create_key();
+    s_ctl_q = xQueueCreate(12, sizeof(ctl_msg_t));
+    if (s_ctl_q) xTaskCreate(ctl_task, "pl_ctl", 6144, NULL, 4, NULL);
+#ifdef PL_HAVE_BLE
+    { const esp_timer_create_args_t a = { .callback = eco_timer_cb, .name = "ble_eco" }; if (esp_timer_create(&a, &s_eco_timer) != ESP_OK) s_eco_timer = NULL; }
+#endif
     ancs_init();                               // iPhone notifications (ANCS): history, app list, worker task
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_event, NULL);
     xTaskCreate(wifi_report_task, "pl_wrep", 4096, NULL, 3, &s_wrep_task);
@@ -977,4 +1241,3 @@ void phone_link_bt_set(bool on) {
     save_bt_pref(on);
     if (xTaskCreate(bt_worker, "bt_switch", 6144, (void *)(intptr_t)on, 4, NULL) != pdPASS) s_bt_busy = false;
 }
-void phone_link_status_changed(void) { ble_notify_status(); }
