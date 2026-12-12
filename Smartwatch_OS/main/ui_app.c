@@ -1201,6 +1201,7 @@ static void update_psave_button_ui(void) {
 static void btn_psave_cb(lv_event_t * e) {
     (void)e;
     power_saving_set(!power_saving_enabled());
+    phone_link_power_changed();
     update_psave_button_ui();
 }
 

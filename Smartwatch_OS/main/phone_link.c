@@ -87,6 +87,10 @@ void phone_link_eco_set(bool on) {
     conn_retune();
 }
 
+// The battery saver (slow connection, slow advertising) only applies while the watch's Power saving switch is ON.
+// With Power saving OFF the user wants full responsiveness: fast connection interval, no skipped events.
+static bool eco_active(void) { return phone_link_eco_enabled() && power_saving_enabled(); }
+
 static void load_or_create_key(void) {
     nvs_handle_t h;
     size_t n = sizeof(s_key);
@@ -334,6 +338,7 @@ static void ctl_task(void *arg) {
                 break;
             case CTL_PSAVE:
                 power_saving_set(m.arg != 0);
+                phone_link_power_changed();
                 ui_settings_refresh();
                 break;
             case CTL_REBOOT:
@@ -1011,7 +1016,7 @@ static void advertise(void) {
     struct ble_gap_adv_params p; memset(&p, 0, sizeof(p));
     p.conn_mode = BLE_GAP_CONN_MODE_UND; p.disc_mode = BLE_GAP_DISC_MODE_GEN;
     int32_t dur = BLE_HS_FOREVER;
-    bool eco = phone_link_eco_enabled();
+    bool eco = eco_active();
     if (eco && s_adv_slow) {
         p.itvl_min = BLE_GAP_ADV_ITVL_MS(1022); p.itvl_max = BLE_GAP_ADV_ITVL_MS(1285);
     } else {
@@ -1022,7 +1027,7 @@ static void advertise(void) {
     if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "adv start rc=%d", rc);
 }
 
-// Battery saver, connection interval. FAST: 30-45 ms (commands, file transfer, ANCS discovery). ECO: 200-230 ms with slave latency 2
+// Battery saver, connection interval. FAST: 30-45 ms (commands, file transfer, ANCS discovery). ECO: 200-230 ms with slave latency 1, only while Power saving is ON
 // (the watch may skip two events when it has nothing to send; an iPhone notification still arrives within ~0.7 s).
 // Values follow Apple's accessory rules: max interval x (latency+1) <= 2 s, min + 15 ms <= max, timeout 2..6 s and > 3x max x (latency+1).
 static uint8_t s_conn_mode = 0;                   // 0 = unknown (iPhone's own choice), 1 = fast, 2 = eco
@@ -1035,7 +1040,7 @@ static void conn_apply(bool fast) {
     if (want == s_conn_mode) return;
     struct ble_gap_upd_params up; memset(&up, 0, sizeof(up));
     if (fast) { up.itvl_min = 24;  up.itvl_max = 36;  up.latency = 0; up.supervision_timeout = 400; }
-    else      { up.itvl_min = 160; up.itvl_max = 184; up.latency = 2; up.supervision_timeout = 600; }
+    else      { up.itvl_min = 160; up.itvl_max = 184; up.latency = 1; up.supervision_timeout = 600; }
     int rc = ble_gap_update_params(s_phone_conn, &up);
     if (rc == 0) { s_conn_mode = want; ESP_LOGI(TAG, "BLE connection: %s interval requested", fast ? "fast" : "slow (battery saver)"); }
     else ESP_LOGW(TAG, "connection update rc=%d", rc);
@@ -1045,7 +1050,7 @@ static void eco_timer_cb(void *arg) {
     (void)arg;
     int32_t left = (int32_t)(s_fast_until_ms - pl_now_ms());
     if (left > 0) { esp_timer_start_once(s_eco_timer, (uint64_t)left * 1000ULL + 1000ULL); return; }   // activity extended the window
-    if (phone_link_eco_enabled()) conn_apply(false);
+    if (eco_active()) conn_apply(false);
 }
 
 static void pl_fast(uint32_t ms) {
@@ -1053,18 +1058,20 @@ static void pl_fast(uint32_t ms) {
     uint32_t until = pl_now_ms() + ms;
     if ((int32_t)(until - s_fast_until_ms) > 0) s_fast_until_ms = until;
     conn_apply(true);
-    if (phone_link_eco_enabled() && s_eco_timer && !esp_timer_is_active(s_eco_timer))
+    if (eco_active() && s_eco_timer && !esp_timer_is_active(s_eco_timer))
         esp_timer_start_once(s_eco_timer, (uint64_t)ms * 1000ULL + 1000ULL);
 }
 
 static void conn_retune(void) {
-    if (!phone_link_eco_enabled()) {
+    if (!eco_active()) {
         conn_apply(true);                                              // saver off: stay fast
         if (s_synced && s_phone_conn == BLE_HS_CONN_HANDLE_NONE && s_adv_slow) { ble_gap_adv_stop(); s_adv_slow = false; advertise(); }
     } else {
         pl_fast(3000);                                                 // back to slow after 3 s
     }
 }
+
+void phone_link_power_changed(void) { conn_retune(); }   // Power saving switch changed (watch or phone)
 
 void phone_link_wake(void) {
     if (s_synced && !s_ble_stopping && s_phone_conn == BLE_HS_CONN_HANDLE_NONE && s_adv_slow) {
@@ -1266,6 +1273,7 @@ bool phone_link_ble_up(void) { return false; }
 static void pl_fast(uint32_t ms) { (void)ms; }
 static void conn_retune(void) {}
 void phone_link_wake(void) {}
+void phone_link_power_changed(void) {}
 #endif
 
 static void ip_event(void *arg, esp_event_base_t base, int32_t id, void *data) {

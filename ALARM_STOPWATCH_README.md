@@ -10,3 +10,5 @@ Days mask: bit0 Sunday ... bit6 Saturday, 0 = once. Max 10 alarms, ASCII labels,
 BOOT button (USB not connected only): screen off -> wakes and shows the clock; on the launcher home -> single click opens the clock. On the clock face BOOT does nothing (no volume change, no mute on long press). With USB, behaviour is unchanged.
 
 NOT built or tested on hardware (no ESP-IDF here); only syntax-checked against stub headers.
+
+Fix: the Bluetooth battery saver (slow connection) now only applies while the watch's Power saving switch is ON. With Power saving OFF the link stays fast, which fixes the Find my watch beep failing ("Peer failed to respond to ATT value indication"). Saver latency reduced from 2 to 1.
