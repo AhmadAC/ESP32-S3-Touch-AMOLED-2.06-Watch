@@ -22,6 +22,7 @@
 #include "alarms.h"
 #include "task_util.h"
 #include "sd_card.h"
+#include "battery_test.h"
 
 static const char *TAG = "SmartwatchOS";
 
@@ -114,5 +115,6 @@ void app_main(void) {
     vlog_trace(TAG, "init_wifi: done");
     alarms_init();        // alarm clock timer (needs the time zone set above); the stopwatch needs no init
     phone_link_start();   // BLE GATT server + HTTP API for the phone app
+    battery_test_resume();   // a battery test that was running before a reboot carries on
     vlog_trace(TAG, "phone_link_start: done, app_main returning");
 }

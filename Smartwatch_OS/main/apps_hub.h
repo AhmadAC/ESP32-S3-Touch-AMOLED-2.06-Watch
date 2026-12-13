@@ -17,6 +17,7 @@ void apps_open_servo(lv_event_t *e);
 void apps_open_notify(lv_event_t *e);   // app_notify.c: iPhone notifications (ANCS)
 void apps_open_alarm(lv_event_t *e);       // app_alarm.c: alarm clock (alarms.c holds the data)
 void apps_open_stopwatch(lv_event_t *e);   // app_stopwatch.c
+void apps_open_battery(lv_event_t *e);     // app_battery.c: battery level and full battery test
 void apps_open_dog(lv_event_t *e);      // app_dog.c: robot dog over ESP-NOW (drive screen + gesture screen)
 
 // Used by ui_app.c / hardware_button.c

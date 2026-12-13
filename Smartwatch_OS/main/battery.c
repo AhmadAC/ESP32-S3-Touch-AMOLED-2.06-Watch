@@ -141,6 +141,10 @@ bool axp2101_init_pmu(i2c_master_bus_handle_t bus) {
     return true;
 }
 
+bool axp2101_read_regs(uint8_t reg, uint8_t *buf, size_t len) {
+    return axp_read_bytes(reg, buf, len);
+}
+
 float axp2101_get_voltage(void) {
     // Read VBAT_H (0x34) and VBAT_L (0x35) in ONE transaction so the two bytes
     // always belong to the same ADC conversion (two separate reads can straddle

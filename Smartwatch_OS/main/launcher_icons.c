@@ -19,6 +19,7 @@
 #define ROW_4        710
 #define ROW_5        910
 #define ROW_6        1110
+#define ROW_7        1310
 #define PANEL_W      410
 #define PANEL_H      502
 
@@ -157,6 +158,13 @@ static void glyph_alarm(lv_obj_t * t, lv_color_t tile_col) {
     ring(t, 26, 7, w, tile_col, LV_OPA_COVER, 34, -30);
 }
 
+static void glyph_battery(lv_obj_t * t, lv_color_t tile_col) {
+    lv_color_t w = lv_color_white();
+    shape(t, 46, 76, 10, w, 0, 4);                          // body
+    shape(t, 22, 10, 3, w, 0, -38);                         // terminal
+    shape(t, 30, 36, 4, tile_col, 0, -10);                  // empty part; the white below is the charge
+}
+
 // The Dog tile is the one exception to "plain LVGL shapes": it shows the cobot.svg artwork as an image (dog_icon.c).
 static void glyph_dog(lv_obj_t * t, lv_color_t tile_col) {
     (void)tile_col;
@@ -223,10 +231,11 @@ void launcher_icons_create(lv_obj_t * parent,
 
     make_app(page, COL_LEFT,  ROW_6,      lv_color_hex(0x26A69A), "Stopwatch", glyph_stopwatch, apps_open_stopwatch);
     make_app(page, COL_RIGHT, ROW_6,      lv_color_hex(0xFFA000), "Alarm",     glyph_alarm,     apps_open_alarm);
+    make_app(page, COL_LEFT,  ROW_7,      lv_color_hex(0x43A047), "Battery",   glyph_battery,   apps_open_battery);
 
     lv_obj_t * pad = lv_obj_create(page);                   // empty spacer: room to scroll the last row clear
     lv_obj_remove_style_all(pad);
     lv_obj_set_size(pad, 1, 1);
-    lv_obj_set_pos(pad, 0, ROW_6 + ICON_SIZE + LABEL_GAP + 60);
+    lv_obj_set_pos(pad, 0, ROW_7 + ICON_SIZE + LABEL_GAP + 60);
     lv_obj_remove_flag(pad, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }

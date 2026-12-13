@@ -1707,6 +1707,7 @@ bool ui_remote_open(const char * name) {
     else if (!strcmp(name, "dog"))        { apps_open_dog(NULL);      is_app = true; }
     else if (!strcmp(name, "alarm"))      { apps_open_alarm(NULL);     is_app = true; }
     else if (!strcmp(name, "stopwatch"))  { apps_open_stopwatch(NULL); is_app = true; }
+    else if (!strcmp(name, "battery"))    { apps_open_battery(NULL);   is_app = true; }
     else ok = false;
 
     if (is_app) {

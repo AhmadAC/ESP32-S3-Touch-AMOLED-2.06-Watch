@@ -53,4 +53,8 @@ int  axp2101_poll_power_key_events(void);
 uint8_t axp2101_get_internal_percentage(void);
 void battery_update(battery_tracker_t *tracker, float *out_voltage, float *out_percentage);
 
+#include <stddef.h>
+// Raw PMU registers (battery test log). `len` consecutive registers starting at `reg`.
+bool axp2101_read_regs(uint8_t reg, uint8_t *buf, size_t len);
+
 #endif // BATTERY_H

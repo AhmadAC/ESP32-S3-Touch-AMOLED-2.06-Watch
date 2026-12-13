@@ -12,6 +12,7 @@
 
 void phone_link_start(void);     // call once, after init_wifi()
 bool phone_link_busy(void);       // a phone transfer/command happened in the last few seconds
+bool phone_link_ble_connected(void);   // a phone is connected over BLE right now
 bool phone_link_ble_up(void);    // NimBLE host is running and synced (camera_ble shares it)
 void phone_link_status_changed(void);   // push the status JSON to a connected phone (e.g. the beeper stopped)
 
