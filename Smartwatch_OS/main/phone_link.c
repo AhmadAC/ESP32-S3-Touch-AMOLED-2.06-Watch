@@ -996,8 +996,29 @@ static int gap_cb(struct ble_gap_event *ev, void *arg);
 #define ADV_FAST_MS 30000
 static bool s_adv_slow = false;
 
+// While a phone is connected the watch used to go completely silent. iOS keeps a bonded watch connected for notifications
+// (ANCS), so the phone app could neither scan for it nor, when iOS had not cached our service, ask the system for it, and
+// "reconnect" failed on a watch that Control Center showed as Connected. Keep a slow, non-connectable beacon up instead:
+// flags + our service UUID + name = exactly 31 bytes, no scan response needed. iOS connects to a discovered peripheral
+// that it already holds over the existing link.
+static void advertise_while_connected(void) {
+    uint8_t ad[31]; size_t n = 0;
+    ad[n++] = 2;  ad[n++] = 0x01; ad[n++] = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    ad[n++] = 17; ad[n++] = 0x07; memcpy(ad + n, UUID_SVC.value, 16); n += 16;           // complete list of 128-bit UUIDs
+    ad[n++] = 9;  ad[n++] = 0x09; memcpy(ad + n, "EspWatch", 8); n += 8;                  // complete local name
+    int rc = ble_gap_adv_set_data(ad, (int)n);
+    if (rc) { ESP_LOGW(TAG, "beacon data rc=%d", rc); return; }
+    struct ble_gap_adv_params p; memset(&p, 0, sizeof(p));
+    p.conn_mode = BLE_GAP_CONN_MODE_NON; p.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    p.itvl_min = BLE_GAP_ADV_ITVL_MS(1022); p.itvl_max = BLE_GAP_ADV_ITVL_MS(1285);
+    rc = ble_gap_adv_start(s_addr_type, NULL, BLE_HS_FOREVER, &p, gap_cb, NULL);
+    if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "beacon start rc=%d", rc);
+}
+
 static void advertise(void) {
     if (s_ble_stopping) return;
+    if (ble_gap_adv_active()) ble_gap_adv_stop();                  // the beacon may still be running when a phone leaves
+    if (s_phone_conn != BLE_HS_CONN_HANDLE_NONE) { advertise_while_connected(); return; }
     // Advertising packet: flags + "List of 128-bit Service Solicitation UUIDs" (AD type 0x15) = the ANCS service.
     // That is how an iPhone learns that this accessory wants notifications (ANCS). Name + our own service UUID
     // go into the scan response, which iOS merges with the advertisement.
@@ -1091,6 +1112,7 @@ static int gap_cb(struct ble_gap_event *ev, void *arg) {
             s_phone_conn = ev->connect.conn_handle;
             s_conn_mode = 0;
             pl_fast(20000);                  // pairing + ANCS discovery are many small round trips: keep them quick, then go slow
+            advertise();                     // connecting stopped advertising: put up the discoverable beacon (see above)
         } else {
             s_phone_conn = BLE_HS_CONN_HANDLE_NONE;
             advertise();
