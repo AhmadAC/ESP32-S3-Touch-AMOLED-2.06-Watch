@@ -418,7 +418,7 @@ static void denied(const char *why) {
     ESP_LOGW(TAG, "ANCS not available: %s", why);
     LOCK();
     s_state = ST_DENIED;
-    s_retry_at_ms = now_ms() + 8000;
+    s_retry_at_ms = now_ms() + (s_disc_retry < 6 ? 8000 : 30000);   // quick at first, then every 30 s
     UNLOCK();
 }
 
@@ -605,8 +605,8 @@ static void worker(void *arg) {
             timed_out = true; was_app = (s_req == REQ_APP);
             if (!was_app) s_req = REQ_NONE;
         }
-        if (s_state == ST_DENIED && s_conn != BLE_HS_CONN_HANDLE_NONE && s_disc_retry < 6 &&
-            (int32_t)(now_ms() - s_retry_at_ms) > 0) { s_disc_retry++; retry_disc = true; }
+        if (s_state == ST_DENIED && s_conn != BLE_HS_CONN_HANDLE_NONE &&
+            (int32_t)(now_ms() - s_retry_at_ms) > 0) { if (s_disc_retry < 6) s_disc_retry++; retry_disc = true; }
         UNLOCK();
         if (timed_out) { ESP_LOGW(TAG, "request timed out"); if (was_app) app_lookup_failed(); }
         if (retry_disc) start_discovery();     // e.g. the user just switched "Show Notifications" on in iOS
