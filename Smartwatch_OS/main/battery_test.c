@@ -144,36 +144,84 @@ static void dump_locks_and_tasks(void) {
     fclose(f);
 }
 
-// Total time spent in light sleep since boot, taken from the power-management statistics (needs
-// CONFIG_PM_PROFILING). -1 = not available.
-static int64_t light_sleep_us(void) {
+// One read of the power-management statistics (needs CONFIG_PM_PROFILING):
+//   sleep_us = total time in light sleep since boot (the "SLEEP" row; the row is missing while light sleep is switched
+//              off, e.g. during a phone transfer: -1),
+//   wakes    = how many times CPU core 0 left idle since boot (Total_count of the "rtos0" lock). A quiet watch with the
+//              display off should wake a few dozen times per second at most; the first battery test showed ~1020.
+static bool pm_snapshot(int64_t *sleep_us, int64_t *wakes, int64_t *entries) {
+    *sleep_us = -1;
+    *wakes = -1;
+    *entries = -1;
     FILE *f = fopen(PM_TMP, "w+");
-    if (!f) return -1;
+    if (!f) return false;
     esp_pm_dump_locks(f);
     rewind(f);
     char line[128];
-    int64_t us = -1;
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "SLEEP", 5) != 0) continue;
-        const char *p = strchr(line, 'M');          // "SLEEP     40M        <time us>  <pct>%"
-        if (p) us = strtoll(p + 1, NULL, 10);
-        break;
+        if (strncmp(line, "SLEEP", 5) == 0) {
+            const char *p = strchr(line, 'M');          // "SLEEP     40 M        <time us>  <pct>%"
+            if (p) *sleep_us = strtoll(p + 1, NULL, 10);
+        } else if (strncmp(line, "light_sleep_counts:", 19) == 0) {   // times esp_light_sleep_start() really ran
+            *entries = strtoll(line + 19, NULL, 10);
+        } else if (strncmp(line, "rtos0", 5) == 0) {    // "rtos0   CPU_FREQ_MAX   0   1   <count>   <time us>   <pct> %"
+            char name[16], type[32];
+            int arg, active;
+            long long cnt;
+            if (sscanf(line, "%15s %31s %d %d %lld", name, type, &arg, &active, &cnt) == 5) *wakes = cnt;
+        }
     }
     fclose(f);
-    return us;
+    return true;
 }
 
-// % of the time since the previous call that was spent in light sleep, -1 = unknown.
+static int64_t s_prev_wakes = -1, s_prev_wakes_wall = 0;
+static int64_t s_prev_entries = -1;
+static int     s_sleeps_per_s = -1;                 // REAL light-sleep entries per second (0 = the CPU never slept)
+static int     s_wakes_per_s = -1;                  // result of the last sleep_pct_since_last()
+
+// % of the time since the previous call that was spent in light sleep, -1 = unknown. Also fills s_wakes_per_s.
+// A missing SLEEP row no longer throws the previous reading away: the next sample then covers the longer window.
 static int sleep_pct_since_last(void) {
-    int64_t s = light_sleep_us(), w = esp_timer_get_time();
+    int64_t s, k, e;
+    pm_snapshot(&s, &k, &e);
+    int64_t w = esp_timer_get_time();
     int pct = -1;
+    s_wakes_per_s = -1;
+    s_sleeps_per_s = -1;
     if (s >= 0 && s_prev_sleep_us >= 0 && w > s_prev_wall_us && s >= s_prev_sleep_us) {
         pct = (int)((s - s_prev_sleep_us) * 100 / (w - s_prev_wall_us));
         if (pct > 100) pct = 100;
     }
-    s_prev_sleep_us = s;
-    s_prev_wall_us = w;
+    if (k >= 0 && s_prev_wakes >= 0 && w > s_prev_wakes_wall && k >= s_prev_wakes)
+        s_wakes_per_s = (int)((k - s_prev_wakes) * 1000000LL / (w - s_prev_wakes_wall));
+    if (e >= 0 && s_prev_entries >= 0 && w > s_prev_wakes_wall && e >= s_prev_entries)
+        s_sleeps_per_s = (int)((e - s_prev_entries) * 1000000LL / (w - s_prev_wakes_wall));
+    if (e >= 0) s_prev_entries = e;
+    if (s >= 0) { s_prev_sleep_us = s; s_prev_wall_us = w; }
+    if (k >= 0) { s_prev_wakes = k; s_prev_wakes_wall = w; }
     return pct;
+}
+
+// CPU time of the LVGL task since the previous call, in 0.1 % of the wall time (-1 = unknown). With the display off and
+// low-power mode working this must be 0; the first battery test had it at 3.3 % for hours.
+static int64_t s_prev_lvgl_run = -1, s_prev_lvgl_wall = 0;
+static int lvgl_cpu_permille(void) {
+#if CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    TaskHandle_t h = xTaskGetHandle("taskLVGL");
+    if (!h) return -1;
+    TaskStatus_t ti;
+    vTaskGetInfo(h, &ti, pdFALSE, eRunning);
+    int64_t run = (int64_t)ti.ulRunTimeCounter, wall = esp_timer_get_time();
+    int r = -1;
+    if (s_prev_lvgl_run >= 0 && wall > s_prev_lvgl_wall && run >= s_prev_lvgl_run)
+        r = (int)((run - s_prev_lvgl_run) * 1000 / (wall - s_prev_lvgl_wall));
+    s_prev_lvgl_run = run;
+    s_prev_lvgl_wall = wall;
+    return r;
+#else
+    return -1;
+#endif
 }
 
 static int sample(void) {
@@ -181,17 +229,19 @@ static int sample(void) {
     axp2101_read_regs(0x00, st, 2);
     int mv = read_mv();
     int sleep_pct = sleep_pct_since_last();
+    int wakes = s_wakes_per_s;
+    int lvgl = lvgl_cpu_permille();
     FILE *f = log_open("CSV");
     if (!f) return mv;
     if (ftell(f) == 0) {
         fprintf(f, "n,time,uptime_s,phase,vbat_mv,curve_pct,shown_pct,gauge_pct,status1,status2,usb,charging,"
                    "screen_on,low_power,power_saving,bt_on,bt_connected,wifi,music,phone_busy,light_sleep_pct,"
-                   "heap_int,heap_int_min,heap_psram\n");
+                   "heap_int,heap_int_min,heap_psram,wakeups_per_s,lvgl_cpu_pct,lvgl_suspended,real_sleeps_per_s\n");
     }
     char ts[24];
     time_text(ts, sizeof(ts));
     int usb = (st[0] & 0x20) != 0;
-    fprintf(f, "%d,%s,%lld,%s,%d,%d,%d,%d,0x%02X,0x%02X,%d,%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%u,%u,%u\n",
+    fprintf(f, "%d,%s,%lld,%s,%d,%d,%d,%d,0x%02X,0x%02X,%d,%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%u,%u,%u,%d,%d.%d,%d,%d\n",
             s_st.samples++, ts, (long long)(esp_timer_get_time() / 1000000), s_phase, mv,
             battery_voltage_to_percent(mv / 1000.0f), battery_percent_shown(), axp2101_get_gauge_percentage(),
             st[0], st[1], usb, usb && ((st[1] >> 5) & 7) == 1,
@@ -200,7 +250,8 @@ static int sample(void) {
             mp3_player_is_playing(), phone_link_busy(), sleep_pct,
             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+            wakes, lvgl < 0 ? -1 : lvgl / 10, lvgl < 0 ? 0 : lvgl % 10, low_power_lvgl_suspended(), s_sleeps_per_s);
     fclose(f);
     return mv;
 }

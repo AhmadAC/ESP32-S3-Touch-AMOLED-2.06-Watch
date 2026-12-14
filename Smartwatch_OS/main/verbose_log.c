@@ -14,6 +14,7 @@
 #include "esp_chip_info.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "low_power.h"
 
 static const char *TAG = "VLOG";
 
@@ -172,7 +173,9 @@ static void vlog_task(void *arg) {
     print_status();
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(VLOG_STATUS_PERIOD_MS));
-        print_status();
+        // ~25 UART lines + a heap allocation every 15 s kept the CPU out of light sleep (1.2 % CPU in the battery log).
+        // Nobody reads the console with the display off, so the status block waits for low-power mode to end.
+        if (!low_power_active()) print_status();
     }
 }
 

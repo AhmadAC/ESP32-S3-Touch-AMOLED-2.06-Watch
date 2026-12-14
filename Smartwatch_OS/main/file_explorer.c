@@ -444,6 +444,30 @@ int audio_out_write(const void *data, size_t bytes) {
     return err == ESP_OK ? (int)written : -1;
 }
 
+// Puts the ES8311 into its power-down state (the esp_codec_dev "suspend" sequence). Without it the DAC / analog block stays
+// powered for the rest of the session after the first sound (alarm, beep, music), a few mA on a watch that otherwise idles
+// at very little. The next audio_out_open() runs the full reset + init sequence again, so nothing else has to change.
+static void es8311_standby(void) {
+    if (!s_codec_ready) return;
+    s_codec_ready = false;
+    es8311_write_reg(0x32, 0x00);
+    es8311_write_reg(0x17, 0x00);
+    es8311_write_reg(0x0E, 0xFF);
+    es8311_write_reg(0x12, 0x02);
+    es8311_write_reg(0x14, 0x00);
+    es8311_write_reg(0x0D, 0xFA);
+    es8311_write_reg(0x15, 0x00);
+    es8311_write_reg(0x37, 0x08);
+    es8311_write_reg(0x02, 0x10);
+    es8311_write_reg(0x00, 0x00);
+    es8311_write_reg(0x00, 0x1F);
+    es8311_write_reg(0x01, 0x30);
+    es8311_write_reg(0x01, 0x00);
+    es8311_write_reg(0x45, 0x00);
+    es8311_write_reg(0x0D, 0xFC);
+    es8311_write_reg(0x02, 0x00);
+}
+
 void audio_out_release(void) {
     if (s_i2s_mtx) xSemaphoreTake(s_i2s_mtx, portMAX_DELAY);
     gpio_set_level(GPIO_NUM_46, 0);
@@ -452,6 +476,7 @@ void audio_out_release(void) {
         i2s_del_channel(tx_chan);
         tx_chan = NULL;
     }
+    es8311_standby();
     if (s_i2s_mtx) xSemaphoreGive(s_i2s_mtx);
 }
 

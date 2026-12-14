@@ -1324,10 +1324,17 @@ static void wifi_report_task(void *arg) {
 // A hotspot left on keeps the radio at full power (~100+ mA). Nobody used it for 10 minutes -> reboot back to
 // normal Wi-Fi client mode (the hotspot is only ever started on request, so a reboot returns to the saved network).
 #define AP_IDLE_MS (10u * 60u * 1000u)
+// The hotspot idle clock has its OWN timestamp. It used to call pl_touch() every 30 s while Wi-Fi was not in AP mode,
+// which made phone_link_busy() true for 4 s out of every 30 s (13 % of the time): low_power_boost() then switched the
+// CPU back to 240 MHz with light sleep disabled, over and over, all night, even though nothing was happening.
+static volatile uint32_t s_ap_ref_ms = 0;
 static void ap_idle_cb(void *arg) {
     (void)arg;
-    if (wifi_app_link_state() != WIFI_LINK_AP) { pl_touch(); return; }   // restart the idle clock whenever not in AP mode
-    if (!phone_link_busy() && (uint32_t)(pl_now_ms() - s_act_ms) > AP_IDLE_MS) {
+    uint32_t now = pl_now_ms();
+    if (wifi_app_link_state() != WIFI_LINK_AP) { s_ap_ref_ms = now; return; }   // restart the idle clock whenever not in AP mode
+    uint32_t last = s_ap_ref_ms;
+    if ((int32_t)(s_act_ms - last) > 0) last = s_act_ms;                         // the later of "hotspot started" and "last activity"
+    if (!phone_link_busy() && (uint32_t)(now - last) > AP_IDLE_MS) {
         ESP_LOGW(TAG, "hotspot idle for 10 min -> restarting to save battery");
         esp_restart();
     }

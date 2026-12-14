@@ -321,6 +321,7 @@ static float read_voltage_median(void) {
 #define GAUGE_TRUST_DIFF    8                    // gauge within this many points of the voltage estimate ...
 #define GAUGE_TRUST_POLLS   3                    // ... this many polls in a row -> trusted
 #define GAUGE_DISTRUST_DIFF 20                   // trusted gauge further off than this -> ignored again
+#define GAUGE_MAX_OPTIMISM  10                   // on battery the gauge may read at most this many points above the voltage curve
 #define SHOWN_STALE_US      (8LL * 1000000LL)
 
 static struct {
@@ -332,6 +333,7 @@ static struct {
     float   vraw;            // filtered raw voltage (for the log / out->voltage)
     int     gauge_good;      // consecutive polls with gauge ~ voltage
     bool    gauge_trusted;
+    int64_t last_poll_us;    // previous poll (the filter and the pacing work in elapsed time, not in poll counts)
 } s_bs;
 static volatile int     s_pub_pct = -1;
 static volatile int64_t s_pub_us  = 0;
@@ -375,7 +377,17 @@ static bool battery_poll_locked(battery_tracker_t *tracker, battery_status_t *ou
         else if (phase == 0 || phase == 1) comp = CHG_IR_PRE_V;
     }
     float v_eff = raw_v - comp;
+    // `alpha` is the weight of one poll at the nominal 2 s poll rate. With the screen off nobody polls that often (the
+    // phone status and the battery test ask once a minute), and a fixed per-poll weight then meant a filter time
+    // constant of 20 minutes: the number lagged the real voltage by tens of percent. Scale it with the time that passed.
     float alpha = (tracker && tracker->alpha > 0.0f && tracker->alpha <= 1.0f) ? tracker->alpha : 0.05f;
+    if (s_bs.last_poll_us > 0 && now > s_bs.last_poll_us && alpha < 0.999f) {
+        float dt  = (float)(now - s_bs.last_poll_us) / 1e6f;
+        float tau = -2.0f / logf(1.0f - alpha);                  // seconds
+        alpha = 1.0f - expf(-dt / tau);
+        if (alpha < 0.01f) alpha = 0.01f;
+    }
+    s_bs.last_poll_us = now;
     if (!s_bs.veff_init || fabsf(v_eff - s_bs.veff) > 0.15f) {
         s_bs.veff = v_eff;
         s_bs.vraw = raw_v;
@@ -401,7 +413,11 @@ static bool battery_poll_locked(battery_tracker_t *tracker, battery_status_t *ou
         }
     }
     const bool use_gauge = s_bs.gauge_trusted && soc_gauge >= 0;
-    const int est = use_gauge ? soc_gauge : soc_volt;
+    int est = use_gauge ? soc_gauge : soc_volt;
+    // The AXP2101 gauge in this watch runs optimistic (battery test: 58 % on the gauge while the voltage said 18 %), and
+    // the old 20-point distrust limit let it lead the display for two hours before the voltage forced a 50-point fall.
+    // On battery the gauge may now be at most GAUGE_MAX_OPTIMISM points above the voltage curve.
+    if (use_gauge && !out->vbus_good && est > soc_volt + GAUGE_MAX_OPTIMISM) est = soc_volt + GAUGE_MAX_OPTIMISM;
 
     // 3) target and slow, one-directional movement of the shown value
     const bool pushing = out->charging || cv;                     // the charger is actively filling the cell
@@ -432,11 +448,20 @@ static bool battery_poll_locked(battery_tracker_t *tracker, battery_status_t *ou
                            : (cv && !use_gauge)           ? STEP_CV_US
                            : (!out->vbus_good && diff > 0 && diff < RECOVER_POINTS) ? STEP_RECOVER_US
                                                           : STEP_NORMAL_US;
-                if (now - s_bs.last_step_us >= iv) {
-                    s_bs.shown += (diff > 0) ? 1 : -1;
-                    s_bs.last_step_us = now;
+                // Steps are paced by elapsed time, not by poll count: a poll after a minute of screen-off covers six
+                // 10 s steps instead of one (the shown value used to fall at most 1 point per poll = 1 per minute).
+                int64_t elapsed = now - s_bs.last_step_us;
+                if (elapsed >= iv) {
+                    int steps = (int)(elapsed / iv);
+                    if (steps > abs(diff)) steps = abs(diff);
+                    s_bs.shown += (diff > 0) ? steps : -steps;
+                    s_bs.last_step_us = (steps == abs(diff)) ? now : s_bs.last_step_us + (int64_t)steps * iv;
                 }
+            } else {
+                s_bs.last_step_us = now;                              // nothing may move: pacing starts when a change is allowed
             }
+        } else {
+            s_bs.last_step_us = now;                                  // already on target: pacing starts when it changes
         }
     }
     out->percent = s_bs.shown;

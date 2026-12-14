@@ -22,6 +22,8 @@ bool brightness_set(int percent, bool save);// applies it now; save = remember i
 bool brightness_supported(void);            // false if the board support package has no bsp_display_brightness_set()
 void brightness_preview(int percent);       // applies a level WITHOUT changing or saving the chosen one (dimmed charging screen)
 
+void brightness_panel_sleep(bool sleep);    // panel sleep-in / sleep-out (needs the patched BSP, else no-op); idempotent
+
 void brightness_backlight_on(void);         // bsp_display_backlight_on() + the saved level
 void brightness_backlight_off(void);        // bsp_display_backlight_off()
 

@@ -21,6 +21,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
@@ -35,7 +36,8 @@ static const char *TAG = "HW_BUTTON";
 #define LONG_PRESS_MS     800
 #define PWR_HOLD_MS       500
 #define PWR_SWALLOW_MS    600
-#define LOW_POWER_POLL_MS 40
+#define LOW_POWER_POLL_MS 250        // screen off + low-power mode: the PMU latches a power-key press, BOOT wakes the task by interrupt
+#define USB_POLL_MS       40         // ... but with USB power attached the serial console FIFO must still be drained quickly
 #define MIN_PRESS_MS      25
 #define CHARGE_SCREEN_BRIGHTNESS 25   // % brightness of the charging display (the chosen level is untouched)
 #define CHARGE_SCREEN_OFF_PCT    95   // charging display switches itself off from this battery level on
@@ -103,6 +105,7 @@ void screen_set_on(bool on) {
     ui_set_input_enabled(on);
     if (on) {
         s_chg_full_off = false;
+        brightness_panel_sleep(false);         // wake the panel BEFORE anything is drawn, or the repaint is lost
         low_power_exit();
         ui_charge_screen_show(false);          // the charging display (screen "off" on a charger) goes away
         ui_full_repaint();
@@ -128,8 +131,39 @@ void screen_set_on(bool on) {
     phone_link_status_changed();               // phone app: screen on / off
 }
 
+// BOOT-button wake-up for the slow low-power poll. While the screen is off the task sleeps up to LOW_POWER_POLL_MS between
+// polls instead of 40 ms (about 25 wake-ups a second kept the CPU from really sleeping). A low level on GPIO0 wakes the
+// chip from light sleep and this ISR wakes the task at once, so a short tap is not missed. The interrupt is level
+// triggered and switches itself off in the ISR; the task arms it again only while the button is released.
+static TaskHandle_t s_btn_task = NULL;
+static bool s_boot_armed = false;
+
+static void IRAM_ATTR boot_wake_isr(void *arg) {
+    (void)arg;
+    gpio_intr_disable(BOOT_BUTTON_PIN);
+    BaseType_t hp = pdFALSE;
+    if (s_btn_task) vTaskNotifyGiveFromISR(s_btn_task, &hp);
+    if (hp) portYIELD_FROM_ISR();
+}
+
+static void boot_wake_arm(bool on) {
+    if (on == s_boot_armed) return;
+    if (on) {
+        gpio_set_intr_type(BOOT_BUTTON_PIN, GPIO_INTR_LOW_LEVEL);
+        gpio_wakeup_enable(BOOT_BUTTON_PIN, GPIO_INTR_LOW_LEVEL);
+        esp_sleep_enable_gpio_wakeup();
+        gpio_intr_enable(BOOT_BUTTON_PIN);
+    } else {
+        gpio_intr_disable(BOOT_BUTTON_PIN);
+        gpio_wakeup_disable(BOOT_BUTTON_PIN);
+        gpio_set_intr_type(BOOT_BUTTON_PIN, GPIO_INTR_DISABLE);
+    }
+    s_boot_armed = on;
+}
+
 static void button_task(void *pvParameters) {
     (void)pvParameters;
+    bool     vbus_cached   = false;       // refreshed once a second while the screen is off
     bool     boot_raw_last = true;
     bool     boot_up       = true;
     uint32_t boot_down_ms  = 0;
@@ -254,7 +288,7 @@ static void button_task(void *pvParameters) {
         }
 
         bool pwr_short = false, pwr_long = false;
-        if (++pwr_div >= PWR_POLL_DIV) {
+        if (++pwr_div >= (low_power_active() ? 1 : PWR_POLL_DIV)) {
             pwr_div = 0;
             int ev = axp2101_poll_power_key_events();
             pwr_short = (ev & PWR_KEY_EV_SHORT) != 0;
@@ -342,6 +376,7 @@ static void button_task(void *pvParameters) {
         if (!is_screen_on && (uint32_t)(now - chg_check_ms) >= 1000) {
             chg_check_ms = now;
             bool vbus = axp2101_is_vbus_good();
+            vbus_cached = vbus;
             int  pct  = vbus ? battery_percent_shown() : -1;           // same number as the arc and the top-right icon
             if (!vbus) s_chg_full_off = false;                          // cable pulled: arm again for the next charge
             else if (s_chg_full_off && pct >= 0 && pct < CHARGE_SCREEN_REARM_PCT) s_chg_full_off = false;
@@ -373,7 +408,22 @@ static void button_task(void *pvParameters) {
 
         usb_console_poll(now);          // USB serial REPL (time sync, bootloader): only active with USB power attached
         volume_tick(now);
-        vTaskDelay(pdMS_TO_TICKS(low_power_active() ? LOW_POWER_POLL_MS : POLL_PERIOD_MS));
+        if (low_power_active()) {
+            bool released = gpio_get_level(BOOT_BUTTON_PIN) && boot_up && boot_raw_last;
+            if (!released) {
+                boot_wake_arm(false);                                    // button is being pressed: poll fast to debounce / measure it
+                vTaskDelay(pdMS_TO_TICKS(POLL_PERIOD_MS));
+            } else if (vbus_cached) {
+                boot_wake_arm(false);
+                vTaskDelay(pdMS_TO_TICKS(USB_POLL_MS));
+            } else {
+                boot_wake_arm(true);                                     // a press now wakes the chip and this task immediately
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LOW_POWER_POLL_MS));
+            }
+        } else {
+            boot_wake_arm(false);
+            vTaskDelay(pdMS_TO_TICKS(POLL_PERIOD_MS));
+        }
     }
 }
 
@@ -393,5 +443,9 @@ void init_hardware_button(void) {
     };
     gpio_config(&io_conf);
     usb_drive_init();
-    xTaskCreate(button_task, "button_task", 4608, NULL, 5, NULL);
+    esp_err_t ie = gpio_install_isr_service(0);                          // may already be installed by the BSP
+    if (ie != ESP_OK && ie != ESP_ERR_INVALID_STATE) ESP_LOGW(TAG, "gpio_install_isr_service: %s", esp_err_to_name(ie));
+    gpio_isr_handler_add(BOOT_BUTTON_PIN, boot_wake_isr, NULL);
+    gpio_intr_disable(BOOT_BUTTON_PIN);
+    xTaskCreate(button_task, "button_task", 4608, NULL, 5, &s_btn_task);
 }

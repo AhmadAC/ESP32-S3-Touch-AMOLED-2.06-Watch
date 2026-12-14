@@ -25,6 +25,26 @@ static int clamp_pct(int p) {
     return p;
 }
 
+// Optional BSP extension (see bsp_patch/): puts the SH8601 panel into sleep-in (0x28 + 0x10) / sleep-out (0x11 + 0x29).
+// Weak, so the firmware still links and runs (panel just stays awake at brightness 0) with the stock BSP.
+extern int bsp_panel_sleep_weak(bool sleep) __asm__("bsp_display_sleep") __attribute__((weak));
+#define PANEL_SLEEP_ENABLE 1
+static bool s_panel_asleep = false;
+
+void brightness_panel_sleep(bool sleep) {
+#if PANEL_SLEEP_ENABLE
+    if (!bsp_panel_sleep_weak || sleep == s_panel_asleep) return;
+    if (bsp_panel_sleep_weak(sleep) == 0) {
+        s_panel_asleep = sleep;
+        ESP_LOGI(TAG, "panel %s", sleep ? "sleep-in" : "sleep-out");
+    } else {
+        ESP_LOGW(TAG, "panel %s failed", sleep ? "sleep-in" : "sleep-out");
+    }
+#else
+    (void)sleep;
+#endif
+}
+
 bool brightness_supported(void) { return bsp_brightness_weak != NULL; }
 
 static bool apply(int pct) {
@@ -96,10 +116,12 @@ void brightness_preview(int percent) {
 }
 
 void brightness_backlight_on(void) {
+    brightness_panel_sleep(false);             // no-op unless asleep; must precede any drawing
     bsp_display_backlight_on();                // the BSP switches the panel on at 100 %
     apply(s_pct);                              // ...then bring it back to the chosen level (25 % by default)
 }
 
 void brightness_backlight_off(void) {
     bsp_display_backlight_off();
+    brightness_panel_sleep(true);              // brightness 0 first, then DISPOFF + sleep-in
 }
