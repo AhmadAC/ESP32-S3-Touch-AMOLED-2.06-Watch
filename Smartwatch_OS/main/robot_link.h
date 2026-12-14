@@ -7,7 +7,9 @@
 //     channel=1                    # Wi-Fi channel both ends use (1..13)
 //     car_mac=AA:BB:CC:DD:EE:FF    # receiver MAC; leave out = broadcast to every receiver on the channel
 //     hand_mac=AA:BB:CC:DD:EE:FF
-//     servo_mac=AA:BB:CC:DD:EE:FF  # servo receiver; leave out = auto-discover on the air (Servo app)
+//     servo_mac=AA:BB:CC:DD:EE:FF  # servo receiver; leave out = auto-discover on the air (Servo app).
+//                                  # The Servo app discovers by broadcast anyway and accepts the base (STA) MAC that
+//                                  # esptool prints as well as the SoftAP MAC (base + 1) the ESP32-S3-Zero really uses.
 //     dog_mac=AA:BB:CC:DD:EE:FF    # robot dog; leave out = auto-discover on the air (Dog app)
 //     speed=70                     # starting speed of the car (20..100)
 //     turn_throttle=0              # % of speed kept while LEFT/RIGHT is held (0 = pivot turn)
@@ -126,6 +128,12 @@ void      robot_link_close(void);                   // stops ESP-NOW, gives the 
 bool      robot_link_is_open(void);
 esp_err_t robot_link_send(const void *pkt, size_t len);
 bool      robot_link_tx_ok(void);                   // last esp_now_send() was accepted by the radio
+
+// Link diagnostics (counted since robot_link_open). "acked" = the receiver acknowledged a unicast frame
+// (broadcast frames are never acknowledged, they count as sent only).
+esp_err_t robot_link_send_broadcast(const void *pkt, size_t len);   // always to FF:FF:FF:FF:FF:FF, whatever the peer is
+void      robot_link_tx_stats(uint32_t *sent, uint32_t *failed);    // frames handed to the radio / unicast frames NOT acknowledged
+uint32_t  robot_link_tx_fail_streak(void);                          // unicast frames in a row without an ACK (0 = last one was ACKed)
 
 // Discovery helpers (Servo and Dog app)
 void      robot_link_set_rx_cb(robot_link_rx_cb_t cb);

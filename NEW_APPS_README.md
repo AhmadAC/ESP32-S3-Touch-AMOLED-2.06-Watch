@@ -35,16 +35,25 @@ Power button / Back button closes the open app.
 * If an axis moves the wrong way, set `roll_sign=-1` / `pitch_sign=-1` / `yaw_sign=-1` in `robot.cfg`.
 
 ## Servo
-* Connects by itself: the app broadcasts a DISCOVER packet and hops through Wi-Fi channels 1..13 (starting at
-  `channel=` in `robot.cfg`, default 1) until the servo receiver (`ESP32_Servotest`) answers. Header shows
-  `SEARCH CH n` then `LINKED CH n`. If the link drops for 2.5 s it searches again.
+* Connects by itself: the app broadcasts a DISCOVER packet and hops through Wi-Fi channels (`channel=` in `robot.cfg`
+  first, then 1, 6, 11, then the rest) until the servo receiver (`ESP32_Servotest` or `ESP32_Zero_ServoDC`) answers.
+  Header shows `SEARCH CH n` then `LINKED CH n`. If the link drops for 2.5 s it searches again.
+  Once linked the watch moves to the channel the receiver reports (the Zero receiver is a SoftAP on channel 1, which is
+  also audible on channels 2-4; a link made there drops most frames).
+* While searching, the bottom line shows `Sent n  heard m`: `heard 0` = no receiver is answering on any channel (power,
+  distance, receiver firmware); `heard` counting up but never LINKED = the answering receiver is not your `servo_mac=`.
+  If the receiver answers but never ACKs the watch's frames, CMD / MOTOR are sent as broadcast and the info line says
+  `(broadcast: no ACK)`. The serial log has `ROBOT_LINK` and `APP_SERVO` lines for every step.
 * Horizontal slider 0..180 and five preset buttons: **0 / 45 / 90 / 135 / 180**.
 * The servo does not move until you touch the slider or a preset, so connecting never makes it jump
   (the slider follows the angle the receiver reports until then).
-* **EDIT** opens the GPIO menu (default **GPIO 10**): **< BACK** / **NEXT >** step the pin, **DONE** sends it to the
+* **GPIO** shows **AUTO** (default): the watch does not ask for a pin and uses the one the receiver already drives
+  (GPIO 4 on the ESP32-S3-Zero; the old default GPIO 10 was refused there because a DC motor channel owns it).
+  **EDIT** opens the GPIO menu: **< BACK** / **NEXT >** step the pin (AUTO is the first entry), **DONE** sends it to the
   servo receiver (remembered on the watch), **CANCEL** discards. Pins 19, 20 and 22-32 are skipped.
   The receiver refuses the joystick/button pins; the watch then shows "refused" and which pin is still driven.
 * Optional `servo_mac=AA:BB:CC:DD:EE:FF` in `robot.cfg` talks to one specific receiver; leave it out to auto-discover.
+  Discovery is always a broadcast, and the base MAC that esptool prints and the SoftAP MAC (base + 1) both match.
 * Same ESP-NOW rules as Hand / Car: leaves your router while open, no encryption, do not open the Camera tile too.
 
 ## Dog

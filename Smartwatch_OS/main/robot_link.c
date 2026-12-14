@@ -6,6 +6,7 @@
 #include "esp_wifi.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_idf_version.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #if __has_include("esp_coexist.h")
@@ -26,6 +27,13 @@ static uint8_t s_default_peer[6];
 static volatile robot_link_rx_cb_t s_rx_cb = NULL;
 static volatile uint8_t s_cur_channel = 1;          // the channel the app last asked for (servo / dog hop through them)
 static esp_timer_handle_t s_guard_timer = NULL;
+
+static const uint8_t BCAST_MAC[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+static volatile uint32_t s_tx_sent = 0;             // frames accepted by esp_now_send()
+static volatile uint32_t s_tx_failed = 0;           // unicast frames the receiver did not acknowledge
+static volatile uint32_t s_fail_streak = 0;
+static wifi_bandwidth_t s_saved_bw = WIFI_BW_HT40;
+static bool s_bw_saved = false;
 
 // Radio guard. While a robot app is open the Wi-Fi radio must sit on one channel with power save off, and it
 // has to win the air time against Bluetooth: the iPhone (ANCS) link keeps a BLE connection alive all the time,
@@ -104,6 +112,30 @@ const robot_cfg_t *robot_cfg(void) { return &s_cfg; }
 bool robot_link_is_open(void) { return s_open; }
 bool robot_link_tx_ok(void) { return s_tx_ok; }
 
+// Send result. ESP-NOW unicast frames are acknowledged by the receiver, broadcast frames never are, so only the
+// unicast results say whether the receiver really hears us (this is what tells "linked but nothing moves" apart).
+static void tx_result(const uint8_t *dst, esp_now_send_status_t status) {
+    if (dst && memcmp(dst, BCAST_MAC, 6) == 0) return;
+    if (status == ESP_NOW_SEND_SUCCESS) { s_fail_streak = 0; return; }
+    s_tx_failed++;
+    s_fail_streak++;
+}
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+static void tx_cb(const esp_now_send_info_t *info, esp_now_send_status_t status) {
+    tx_result(info ? info->des_addr : NULL, status);
+}
+#else
+static void tx_cb(const uint8_t *mac, esp_now_send_status_t status) {
+    tx_result(mac, status);
+}
+#endif
+
+void robot_link_tx_stats(uint32_t *sent, uint32_t *failed) {
+    if (sent) *sent = s_tx_sent;
+    if (failed) *failed = s_tx_failed;
+}
+uint32_t robot_link_tx_fail_streak(void) { return s_fail_streak; }
+
 static void rx_wrapper(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     robot_link_rx_cb_t cb = s_rx_cb;
     if (cb && info && info->src_addr && data) cb(info->src_addr, data, len);
@@ -128,16 +160,21 @@ esp_err_t robot_link_set_channel(uint8_t channel) {
 esp_err_t robot_link_set_peer(const uint8_t mac[6]) {
     if (!s_open) return ESP_ERR_INVALID_STATE;
     if (!mac) mac = s_default_peer;
-    if (memcmp(mac, s_peer, 6) == 0) return ESP_OK;
+    if (memcmp(mac, s_peer, 6) == 0 && esp_now_is_peer_exist(mac)) return ESP_OK;
     esp_now_peer_info_t pi = {0};
     memcpy(pi.peer_addr, mac, 6);
     pi.channel = 0;                 // 0 = whatever channel the radio is on now
     pi.ifidx = WIFI_IF_STA;
     pi.encrypt = false;
     esp_err_t e = esp_now_add_peer(&pi);
-    if (e != ESP_OK && e != ESP_ERR_ESPNOW_EXIST) return e;
-    esp_now_del_peer(s_peer);
+    if (e != ESP_OK && e != ESP_ERR_ESPNOW_EXIST) {
+        ESP_LOGE(TAG, "set_peer: esp_now_add_peer: %s", esp_err_to_name(e));
+        return e;
+    }
+    // The broadcast peer stays registered for the whole session: robot_link_send_broadcast() needs it.
+    if (memcmp(s_peer, mac, 6) != 0 && memcmp(s_peer, BCAST_MAC, 6) != 0) esp_now_del_peer(s_peer);
     memcpy(s_peer, mac, 6);
+    s_fail_streak = 0;
     return ESP_OK;
 }
 
@@ -173,6 +210,12 @@ esp_err_t robot_link_open(robot_kind_t kind) {
         wifi_app_radio_release();
         return e;
     }
+    // ESP-NOW only works reliably on a plain 20 MHz channel; a 40 MHz setting left over from the router connection
+    // makes the radio listen on primary + secondary channel. Remember the old value and put it back on close.
+    s_bw_saved = (esp_wifi_get_bandwidth(WIFI_IF_STA, &s_saved_bw) == ESP_OK);
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    s_tx_sent = s_tx_failed = s_fail_streak = 0;
+
     const uint8_t *want = s_cfg.hand_mac;
     const char *kind_name = "hand";
     switch (kind) {
@@ -184,6 +227,16 @@ esp_err_t robot_link_open(robot_kind_t kind) {
     memcpy(s_peer, want, 6);
     memcpy(s_default_peer, want, 6);
     esp_now_register_recv_cb(rx_wrapper);
+    esp_now_register_send_cb(tx_cb);
+    {   // the broadcast peer is always there: DISCOVER goes out on it even when a unicast peer is configured
+        esp_now_peer_info_t bp = {0};
+        memcpy(bp.peer_addr, BCAST_MAC, 6);
+        bp.channel = 0;
+        bp.ifidx = WIFI_IF_STA;
+        bp.encrypt = false;
+        esp_err_t be = esp_now_add_peer(&bp);
+        if (be != ESP_OK && be != ESP_ERR_ESPNOW_EXIST) ESP_LOGW(TAG, "broadcast peer: %s", esp_err_to_name(be));
+    }
     esp_now_peer_info_t pi = {0};
     memcpy(pi.peer_addr, s_peer, 6);
     pi.channel = 0;                 // 0 = whatever channel the radio is on (set by radio_acquire)
@@ -192,7 +245,9 @@ esp_err_t robot_link_open(robot_kind_t kind) {
     e = esp_now_add_peer(&pi);
     if (e != ESP_OK && e != ESP_ERR_ESPNOW_EXIST) {
         ESP_LOGE(TAG, "esp_now_add_peer: %s", esp_err_to_name(e));
+        esp_now_unregister_send_cb();
         esp_now_deinit();
+        if (s_bw_saved) esp_wifi_set_bandwidth(WIFI_IF_STA, s_saved_bw);
         wifi_app_radio_release();
         return e;
     }
@@ -203,9 +258,11 @@ esp_err_t robot_link_open(robot_kind_t kind) {
         if (esp_timer_create(&a, &s_guard_timer) != ESP_OK) s_guard_timer = NULL;
     }
     if (s_guard_timer) esp_timer_start_periodic(s_guard_timer, 1000000);
-    ESP_LOGI(TAG, "open: %s -> %02x:%02x:%02x:%02x:%02x:%02x on channel %d",
+    uint8_t my[6] = {0};
+    esp_wifi_get_mac(WIFI_IF_STA, my);
+    ESP_LOGI(TAG, "open: %s -> %02x:%02x:%02x:%02x:%02x:%02x on channel %d (this watch %02x:%02x:%02x:%02x:%02x:%02x)",
              kind_name, s_peer[0], s_peer[1], s_peer[2], s_peer[3], s_peer[4], s_peer[5],
-             s_cfg.channel);
+             robot_link_channel(), my[0], my[1], my[2], my[3], my[4], my[5]);
     return ESP_OK;
 }
 
@@ -218,15 +275,38 @@ void robot_link_close(void) {
 #endif
     s_rx_cb = NULL;
     esp_now_unregister_recv_cb();
+    esp_now_unregister_send_cb();
     esp_now_del_peer(s_peer);
     esp_now_deinit();
+    if (s_bw_saved) { esp_wifi_set_bandwidth(WIFI_IF_STA, s_saved_bw); s_bw_saved = false; }
     wifi_app_radio_release();
-    ESP_LOGI(TAG, "closed");
+    ESP_LOGI(TAG, "closed (%u frames sent, %u unicast frames without ACK)", (unsigned)s_tx_sent, (unsigned)s_tx_failed);
+}
+
+static esp_err_t send_to(const uint8_t *mac, const void *pkt, size_t len) {
+    esp_err_t e = esp_now_send(mac, (const uint8_t *)pkt, len);
+    if (e == ESP_ERR_ESPNOW_NOT_FOUND) {                  // peer table lost the entry (e.g. after a radio restart): add it again
+        esp_now_peer_info_t pi = {0};
+        memcpy(pi.peer_addr, mac, 6);
+        pi.channel = 0;
+        pi.ifidx = WIFI_IF_STA;
+        pi.encrypt = false;
+        if (esp_now_add_peer(&pi) == ESP_OK) e = esp_now_send(mac, (const uint8_t *)pkt, len);
+    }
+    if (e == ESP_OK) s_tx_sent++;
+    return e;
 }
 
 esp_err_t robot_link_send(const void *pkt, size_t len) {
     if (!s_open) return ESP_ERR_INVALID_STATE;
-    esp_err_t e = esp_now_send(s_peer, (const uint8_t *)pkt, len);
+    esp_err_t e = send_to(s_peer, pkt, len);
+    s_tx_ok = (e == ESP_OK);
+    return e;
+}
+
+esp_err_t robot_link_send_broadcast(const void *pkt, size_t len) {
+    if (!s_open) return ESP_ERR_INVALID_STATE;
+    esp_err_t e = send_to(BCAST_MAC, pkt, len);
     s_tx_ok = (e == ESP_OK);
     return e;
 }
