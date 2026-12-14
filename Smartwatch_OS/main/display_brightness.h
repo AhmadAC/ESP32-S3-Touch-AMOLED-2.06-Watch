@@ -2,6 +2,8 @@
 //
 // AMOLED brightness, controlled from the phone app (EspWatch Link -> Settings -> Watch brightness).
 //   * level is a percent, 5..100 (never fully dark, so the screen cannot be "lost")
+//   * default is BRIGHTNESS_DEFAULT (25 %): used on a fresh / erased watch and applied once after flashing this
+//     firmware (see brightness_init), so a reboot or a reflash never starts at 100 %
 //   * saved in NVS (namespace "smartwatch", key "bright") a moment after the last change
 //   * re-applied every time the screen is switched on: bsp_display_backlight_on() resets the panel to full
 //     brightness, so every place that used to call it now calls brightness_backlight_on() instead.
@@ -12,6 +14,7 @@
 
 #define BRIGHTNESS_MIN      5
 #define BRIGHTNESS_MAX      100
+#define BRIGHTNESS_DEFAULT  25
 
 void brightness_init(void);                 // loads the saved level from NVS (call once, after nvs_flash_init)
 int  brightness_get(void);                  // current level in percent

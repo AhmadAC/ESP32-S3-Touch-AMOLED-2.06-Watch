@@ -13,6 +13,7 @@
 #include "low_power.h"
 #include "volume.h"
 #include "display_brightness.h"
+#include "beeper.h"
 #include "display_guard.h"
 #include "verbose_log.h"
 #include "sd_card.h"
@@ -78,6 +79,8 @@ static lv_obj_t * btn_bt_toggle;
 static lv_obj_t * lbl_bt_toggle;
 static lv_obj_t * btn_psave;
 static lv_obj_t * lbl_psave;
+static lv_obj_t * btn_beepscr = NULL;      // Settings: "Beeping screen" on/off
+static lv_obj_t * lbl_beepscr = NULL;
 static lv_obj_t * reboot_overlay = NULL;
 static lv_obj_t * ap_overlay = NULL;       // "Network Setup" full-screen overlay
 static bool       ap_started = false;
@@ -1212,6 +1215,24 @@ static void btn_psave_cb(lv_event_t * e) {
     update_psave_button_ui();
 }
 
+static void update_beepscr_button_ui(void) {
+    if (!btn_beepscr || !lbl_beepscr) return;
+    if (beeper_overlay_enabled()) {
+        lv_obj_set_style_bg_color(btn_beepscr, lv_color_make(0, 150, 80), 0);
+        lv_label_set_text(lbl_beepscr, LV_SYMBOL_BELL " Beep screen: ON");
+    } else {
+        lv_obj_set_style_bg_color(btn_beepscr, lv_color_make(80, 80, 80), 0);
+        lv_label_set_text(lbl_beepscr, LV_SYMBOL_BELL " Beep screen: OFF");
+    }
+}
+
+static void btn_beepscr_cb(lv_event_t * e) {
+    (void)e;
+    beeper_overlay_set(!beeper_overlay_enabled());     // saved in NVS; the phone app sees it in the status ("bo")
+    update_beepscr_button_ui();
+    phone_link_status_changed();
+}
+
 static void btn_ap_mode_cb(lv_event_t * e) {
     (void)e;
     if (ap_overlay) return;
@@ -1546,7 +1567,7 @@ void build_ui(void) {
     lv_obj_add_event_cb(slider_volume, slider_volume_cb, LV_EVENT_VALUE_CHANGED, NULL);
     volume_label_refresh();
 
-    const int BH = 44, STEP = 48;                 // 7 buttons (incl. Back and Flash) must fit under the volume slider
+    const int BH = 40, STEP = 44;                 // 8 buttons (incl. Back and Flash) must fit under the volume slider
     int by = 138;
 
     btn_wifi_toggle = lv_button_create(tile_settings);
@@ -1577,6 +1598,16 @@ void build_ui(void) {
     lv_obj_center(lbl_psave);
     update_psave_button_ui();
     lv_obj_add_event_cb(btn_psave, btn_psave_cb, LV_EVENT_CLICKED, NULL);
+    by += STEP;
+
+    btn_beepscr = lv_button_create(tile_settings);
+    lv_obj_set_size(btn_beepscr, 240, BH);
+    lv_obj_align(btn_beepscr, LV_ALIGN_TOP_MID, 0, by);
+    lbl_beepscr = lv_label_create(btn_beepscr);
+    lv_obj_set_style_text_color(lbl_beepscr, lv_color_white(), 0);
+    lv_obj_center(lbl_beepscr);
+    update_beepscr_button_ui();
+    lv_obj_add_event_cb(btn_beepscr, btn_beepscr_cb, LV_EVENT_CLICKED, NULL);
     by += STEP;
 
     lv_obj_t * btn_timeout = lv_button_create(tile_settings);
@@ -1763,6 +1794,7 @@ void ui_settings_refresh(void) {
     if (!bsp_display_lock(500)) return;
     if (btn_wifi_toggle && lbl_wifi_toggle) update_wifi_toggle_button_ui();
     if (btn_psave && lbl_psave) update_psave_button_ui();
+    update_beepscr_button_ui();
     timeout_label_refresh();
     bsp_display_unlock();
 }

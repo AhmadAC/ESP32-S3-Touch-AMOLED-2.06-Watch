@@ -15,7 +15,7 @@ static const char *TAG = "BRIGHT";
 // builds (the phone app then gets an error instead of the firmware failing to link).
 extern int bsp_brightness_weak(int percent) __asm__("bsp_display_brightness_set") __attribute__((weak));
 
-static volatile int s_pct = BRIGHTNESS_MAX;
+static volatile int s_pct = BRIGHTNESS_DEFAULT;
 static esp_timer_handle_t s_save_timer = NULL;
 static volatile bool s_dirty = false;
 
@@ -47,11 +47,23 @@ static void save_timer_cb(void *arg) {
     if (s_dirty) save_now();
 }
 
+// NVS survives a reflash of the app, so a level saved by an older firmware (default was 100 %) would otherwise
+// stay. BRIGHT_SCHEMA marks "this firmware's 25 % default has been applied": the first boot with it resets the
+// saved level to BRIGHTNESS_DEFAULT once; after that the level chosen on the watch / phone app is remembered.
+#define BRIGHT_SCHEMA 1
+
 void brightness_init(void) {
-    uint8_t v = BRIGHTNESS_MAX;
+    uint8_t v = BRIGHTNESS_DEFAULT, schema = 0;
     nvs_handle_t h;
-    if (nvs_open("smartwatch", NVS_READONLY, &h) == ESP_OK) {
+    if (nvs_open("smartwatch", NVS_READWRITE, &h) == ESP_OK) {
         nvs_get_u8(h, "bright", &v);
+        nvs_get_u8(h, "bright_v", &schema);
+        if (schema != BRIGHT_SCHEMA) {
+            v = BRIGHTNESS_DEFAULT;
+            nvs_set_u8(h, "bright", v);
+            nvs_set_u8(h, "bright_v", BRIGHT_SCHEMA);
+            nvs_commit(h);
+        }
         nvs_close(h);
     }
     s_pct = clamp_pct((int)v);
@@ -85,7 +97,7 @@ void brightness_preview(int percent) {
 
 void brightness_backlight_on(void) {
     bsp_display_backlight_on();                // the BSP switches the panel on at 100 %
-    if (s_pct < BRIGHTNESS_MAX) apply(s_pct);  // ...then bring it back to the chosen level
+    apply(s_pct);                              // ...then bring it back to the chosen level (25 % by default)
 }
 
 void brightness_backlight_off(void) {

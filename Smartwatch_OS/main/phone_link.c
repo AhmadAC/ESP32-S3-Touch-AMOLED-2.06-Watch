@@ -414,7 +414,7 @@ static bool exec_command(const char *buf, size_t len, bool from_ble) {
         } else if (!strcmp(cmd, "beep_screen")) {
             // {"cmd":"beep_screen","on":true|false}: show (default) or skip the red "Beeping..." screen while the watch beeps
             bool on;
-            if (json_flag(j, "on", &on)) { beeper_overlay_set(on); ok = true; }
+            if (json_flag(j, "on", &on)) { beeper_overlay_set(on); ui_settings_refresh(); ok = true; }   // refresh: the watch's Settings switch follows
         } else if (!strcmp(cmd, "screen")) {
             // {"cmd":"screen","on":true|false}: watch display on / off (same as the POWER button)
             bool on;
