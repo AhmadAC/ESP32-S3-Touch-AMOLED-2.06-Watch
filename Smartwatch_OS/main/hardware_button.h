@@ -19,6 +19,8 @@
 //      volume is not changed; while the drive is on, 1 click -> back to the watch. See usb_drive.h)
 //     hold 0.8 s -> mute / un-mute
 //     display off: wakes the display
+//   USB cable attached: the watch also answers a serial REPL on its USB port (set the time from the computer, enter the
+//   bootloader). See usb_console.h.
 #ifndef HARDWARE_BUTTON_H
 #define HARDWARE_BUTTON_H
 

@@ -17,6 +17,7 @@
 #include "alarms.h"
 #include "apps_hub.h"
 #include "usb_drive.h"
+#include "usb_console.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -370,6 +371,7 @@ static void button_task(void *pvParameters) {
         }
         if (low_power_active()) low_power_boost(phone_link_busy() || !deep_idle_ok());
 
+        usb_console_poll(now);          // USB serial REPL (time sync, bootloader): only active with USB power attached
         volume_tick(now);
         vTaskDelay(pdMS_TO_TICKS(low_power_active() ? LOW_POWER_POLL_MS : POLL_PERIOD_MS));
     }

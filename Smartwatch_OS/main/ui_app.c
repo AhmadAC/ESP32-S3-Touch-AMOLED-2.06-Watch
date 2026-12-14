@@ -16,6 +16,7 @@
 #include "display_guard.h"
 #include "verbose_log.h"
 #include "sd_card.h"
+#include "usb_console.h"
 #include "img_core.h"
 #include "esp_heap_caps.h"
 #include "nvs.h"
@@ -652,6 +653,12 @@ void action_custom_action(lv_event_t * e) {
 static void btn_back_settings_cb(lv_event_t * e) {
     (void)e;
     lv_obj_set_tile(tv, tile_launcher, LV_ANIM_ON);
+}
+
+static void btn_flash_cb(lv_event_t * e) {
+    (void)e;
+    vlog_trace("UI", "Settings: Flash tapped -> restart into the bootloader");
+    usb_console_request_bootloader();       // shows "Flash mode", then restarts into the ROM download mode
 }
 
 static void btn_back_tools_cb(lv_event_t * e) {
@@ -1539,7 +1546,7 @@ void build_ui(void) {
     lv_obj_add_event_cb(slider_volume, slider_volume_cb, LV_EVENT_VALUE_CHANGED, NULL);
     volume_label_refresh();
 
-    const int BH = 48, STEP = 54;                 // 6 buttons must fit under the volume slider
+    const int BH = 44, STEP = 48;                 // 7 buttons (incl. Back and Flash) must fit under the volume slider
     int by = 138;
 
     btn_wifi_toggle = lv_button_create(tile_settings);
@@ -1605,6 +1612,20 @@ void build_ui(void) {
     lv_obj_set_style_text_color(lbl_back_settings, lv_color_white(), 0);
     lv_obj_center(lbl_back_settings);
     lv_obj_add_event_cb(btn_back_settings, btn_back_settings_cb, LV_EVENT_CLICKED, NULL);
+    by += STEP;
+
+    // Flash: restarts the watch straight into the ROM bootloader (download mode), so it can be flashed from the
+    // computer without the PWR 5 s / BOOT dance. Last button on the screen on purpose.
+    lv_obj_t * btn_flash = lv_button_create(tile_settings);
+    lv_obj_set_size(btn_flash, 240, BH);
+    lv_obj_set_style_bg_color(btn_flash, lv_color_make(150, 85, 0), 0);
+    lv_obj_align(btn_flash, LV_ALIGN_TOP_MID, 0, by);
+
+    lv_obj_t * lbl_flash = lv_label_create(btn_flash);
+    lv_label_set_text(lbl_flash, LV_SYMBOL_DOWNLOAD " Flash");
+    lv_obj_set_style_text_color(lbl_flash, lv_color_white(), 0);
+    lv_obj_center(lbl_flash);
+    lv_obj_add_event_cb(btn_flash, btn_flash_cb, LV_EVENT_CLICKED, NULL);
 
     // --- CAMERA TILE ---
     canvas = lv_canvas_create(tile_camera);
