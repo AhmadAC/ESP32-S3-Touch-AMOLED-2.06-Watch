@@ -35,6 +35,7 @@ bool axp2101_is_vbus_good(void);
 int  axp2101_get_gauge_percentage(void);   // -1 on I2C error
 
 bool axp2101_power_off(void);              // soft power-off through the PMU (false if the I2C write failed)
+bool axp2101_power_off(void);              // soft power-off through the PMU (false if the I2C write failed)
 bool axp2101_init_pmu(i2c_master_bus_handle_t bus);
 float axp2101_get_voltage(void);
 bool axp2101_is_battery_present(void);
