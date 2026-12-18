@@ -141,6 +141,13 @@ bool axp2101_init_pmu(i2c_master_bus_handle_t bus) {
     return true;
 }
 
+// Software power-off: AXP2101 COMMON_CONFIG (0x10) bit 0 = soft power off (same as XPowersLib shutdown()).
+bool axp2101_power_off(void) {
+    uint8_t v = 0;
+    if (!axp_read(0x10, &v)) return false;
+    return axp_write(0x10, (uint8_t)(v | 0x01));
+}
+
 bool axp2101_read_regs(uint8_t reg, uint8_t *buf, size_t len) {
     return axp_read_bytes(reg, buf, len);
 }
