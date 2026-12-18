@@ -131,6 +131,36 @@ void screen_set_on(bool on) {
     phone_link_status_changed();               // phone app: screen on / off
 }
 
+// Software shutdown (Settings > Shut down). Runs in its own short task: the screen goes dark first, then the PMU is told
+// to cut the power. On battery the watch is then really off (switch on again with a press of the power key). If the PMU
+// keeps the rails up (e.g. USB power attached) the code is still running afterwards, so the watch falls back to a plain
+// "display off" instead of pretending to be off.
+static volatile bool s_shutdown_busy = false;
+
+static void shutdown_task(void *arg) {
+    (void)arg;
+    ESP_LOGW(TAG, "Shutdown requested -> PMU power off");
+    vTaskDelay(pdMS_TO_TICKS(400));                // let the "Shutting down" label reach the panel
+    brightness_backlight_off();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    if (!axp2101_power_off()) ESP_LOGE(TAG, "PMU power-off command failed");
+    vTaskDelay(pdMS_TO_TICKS(2000));               // still alive: the PMU did not cut the supply
+    ESP_LOGW(TAG, "Still running after the power-off command (USB power?) -> display off instead");
+    screen_set_on(false);
+    s_shutdown_busy = false;
+    vTaskDelete(NULL);
+}
+
+void watch_shutdown(void) {
+    if (s_shutdown_busy) return;
+    s_shutdown_busy = true;
+    if (xTaskCreate(shutdown_task, "shutdown", 3072, NULL, 5, NULL) != pdPASS) {
+        s_shutdown_busy = false;                   // no RAM for the task: run the same steps here
+        brightness_backlight_off();
+        axp2101_power_off();
+    }
+}
+
 // BOOT-button wake-up for the slow low-power poll. While the screen is off the task sleeps up to LOW_POWER_POLL_MS between
 // polls instead of 40 ms (about 25 wake-ups a second kept the CPU from really sleeping). A low level on GPIO0 wakes the
 // chip from light sleep and this ISR wakes the task at once, so a short tap is not missed. The interrupt is level
@@ -202,8 +232,7 @@ static void button_task(void *pvParameters) {
                     beeper_stop();                  // find-my-watch alarm: this press only silences it
                     boot_swallow = true;
                 } else if (!is_screen_on) {
-                    screen_set_on(true);
-                    if (!axp2101_is_vbus_good()) ui_remote_open("clock");   // no USB: BOOT on a dark watch shows the clock face
+                    screen_set_on(true);                // same as the power key: just wake, no slide to the clock face
                     boot_swallow = true;
                 } else {
                     boot_swallow = false;
@@ -233,7 +262,8 @@ static void button_task(void *pvParameters) {
                         ESP_LOGI(TAG, "BOOT: click on the home screen -> clock face");
                         ui_remote_open("clock");
                     } else if (boot_clicks == 0 && ui_is_clock_face()) {
-                        ESP_LOGI(TAG, "BOOT: click on the clock face -> ignored (no volume change)");
+                        ESP_LOGI(TAG, "BOOT: click on the clock face -> display off");
+                        screen_set_on(false);
                     } else if (boot_clicks == 0) {
                         vol_before = volume_get();
                         if (volume_is_muted()) volume_set(vol_before);
@@ -389,7 +419,10 @@ static void button_task(void *pvParameters) {
                 brightness_backlight_off();
             } else if (vbus && s_chg_scr && !s_chg_full_off && !ui_charge_screen_active()) {
                 low_power_exit();
+                brightness_panel_sleep(false);          // wake the panel BEFORE drawing, or the charge screen is lost and the
+                                                        // old clock frame shows instead (same rule as in screen_set_on)
                 ui_charge_screen_show(true);
+                ui_full_repaint();
                 vTaskDelay(pdMS_TO_TICKS(80));
                 brightness_backlight_on();
                 brightness_preview(CHARGE_SCREEN_BRIGHTNESS);

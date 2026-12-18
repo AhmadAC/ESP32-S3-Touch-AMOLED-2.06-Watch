@@ -34,6 +34,7 @@ int  battery_voltage_to_percent(float volts);
 bool axp2101_is_vbus_good(void);
 int  axp2101_get_gauge_percentage(void);   // -1 on I2C error
 
+bool axp2101_power_off(void);              // soft power-off through the PMU (false if the I2C write failed)
 bool axp2101_init_pmu(i2c_master_bus_handle_t bus);
 float axp2101_get_voltage(void);
 bool axp2101_is_battery_present(void);
@@ -57,4 +58,4 @@ void battery_update(battery_tracker_t *tracker, float *out_voltage, float *out_p
 // Raw PMU registers (battery test log). `len` consecutive registers starting at `reg`.
 bool axp2101_read_regs(uint8_t reg, uint8_t *buf, size_t len);
 
-#endif // BATTERY_H
+#endif // BATTERY_H

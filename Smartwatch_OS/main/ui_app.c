@@ -664,6 +664,37 @@ static void btn_flash_cb(lv_event_t * e) {
     usb_console_request_bootloader();       // shows "Flash mode", then restarts into the ROM download mode
 }
 
+// Shut down: first tap arms the button ("Tap again to confirm", red), a second tap within 3 s powers the watch off.
+static lv_obj_t   * lbl_shutdown = NULL;
+static lv_timer_t * s_shutdown_timer = NULL;
+static bool         s_shutdown_armed = false;
+
+static void shutdown_disarm_cb(lv_timer_t * t) {
+    (void)t;
+    s_shutdown_timer = NULL;                 // one-shot: LVGL deletes the timer itself after this call
+    s_shutdown_armed = false;
+    if (lbl_shutdown) lv_label_set_text(lbl_shutdown, LV_SYMBOL_POWER " Shut down");
+}
+
+static void btn_shutdown_cb(lv_event_t * e) {
+    (void)e;
+    if (!s_shutdown_armed) {
+        s_shutdown_armed = true;
+        if (lbl_shutdown) lv_label_set_text(lbl_shutdown, "Tap again to confirm");
+        if (s_shutdown_timer) lv_timer_delete(s_shutdown_timer);
+        s_shutdown_timer = lv_timer_create(shutdown_disarm_cb, 3000, NULL);
+        lv_timer_set_repeat_count(s_shutdown_timer, 1);
+        return;
+    }
+    if (s_shutdown_timer) { lv_timer_delete(s_shutdown_timer); s_shutdown_timer = NULL; }
+    s_shutdown_armed = false;
+    if (lbl_shutdown) lv_label_set_text(lbl_shutdown, "Shutting down...");
+    s_shutdown_timer = lv_timer_create(shutdown_disarm_cb, 6000, NULL);   // only fires if the PMU kept power (USB): label resets
+    lv_timer_set_repeat_count(s_shutdown_timer, 1);
+    vlog_trace("UI", "Settings: Shut down confirmed -> PMU power off");
+    watch_shutdown();
+}
+
 static void btn_back_tools_cb(lv_event_t * e) {
     (void)e;
     vlog_trace("UI", "Files: Close button");
@@ -676,6 +707,12 @@ static void btn_back_tools_cb(lv_event_t * e) {
 static void tile_click_cb(lv_event_t * e) {
     (void)e;
     lv_obj_set_tile(tv, tile_launcher, LV_ANIM_ON);
+}
+
+// Tap on the clock face: straight to the home screen, no scroll animation.
+static void tile_clock_click_cb(lv_event_t * e) {
+    (void)e;
+    lv_obj_set_tile(tv, tile_launcher, LV_ANIM_OFF);
 }
 
 static void tv_value_changed_cb(lv_event_t * e) {
@@ -1537,7 +1574,7 @@ void build_ui(void) {
     lv_obj_align(label_clock_minutes, LV_ALIGN_CENTER, 0, 110);
 
     lv_obj_add_flag(tile_clock, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(tile_clock, tile_click_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(tile_clock, tile_clock_click_cb, LV_EVENT_CLICKED, NULL);
 
     // --- LAUNCHER TILE ---
     launcher_icons_create(tile_launcher, action_open_clock, action_camera,
@@ -1567,7 +1604,7 @@ void build_ui(void) {
     lv_obj_add_event_cb(slider_volume, slider_volume_cb, LV_EVENT_VALUE_CHANGED, NULL);
     volume_label_refresh();
 
-    const int BH = 40, STEP = 44;                 // 8 buttons (incl. Back and Flash) must fit under the volume slider
+    const int BH = 36, STEP = 38;                 // 9 buttons (incl. Back, Flash and Shut down) must fit under the volume slider (502 px)
     int by = 138;
 
     btn_wifi_toggle = lv_button_create(tile_settings);
@@ -1657,6 +1694,19 @@ void build_ui(void) {
     lv_obj_set_style_text_color(lbl_flash, lv_color_white(), 0);
     lv_obj_center(lbl_flash);
     lv_obj_add_event_cb(btn_flash, btn_flash_cb, LV_EVENT_CLICKED, NULL);
+    by += STEP;
+
+    // Shut down: powers the watch off through the PMU (no need to hold the power key). Two taps, see btn_shutdown_cb.
+    lv_obj_t * btn_shutdown = lv_button_create(tile_settings);
+    lv_obj_set_size(btn_shutdown, 240, BH);
+    lv_obj_set_style_bg_color(btn_shutdown, lv_color_make(170, 30, 30), 0);
+    lv_obj_align(btn_shutdown, LV_ALIGN_TOP_MID, 0, by);
+
+    lbl_shutdown = lv_label_create(btn_shutdown);
+    lv_label_set_text(lbl_shutdown, LV_SYMBOL_POWER " Shut down");
+    lv_obj_set_style_text_color(lbl_shutdown, lv_color_white(), 0);
+    lv_obj_center(lbl_shutdown);
+    lv_obj_add_event_cb(btn_shutdown, btn_shutdown_cb, LV_EVENT_CLICKED, NULL);
 
     // --- CAMERA TILE ---
     canvas = lv_canvas_create(tile_camera);
