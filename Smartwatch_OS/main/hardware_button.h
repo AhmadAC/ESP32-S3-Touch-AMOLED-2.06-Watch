@@ -17,6 +17,7 @@
 //     (Dog app open: 1 click -> switch between the drive screen and the gesture screen, volume is not changed)
 //     (USB cable attached, clock / home screen: 1 click -> SD card shows up as a USB drive on the computer,
 //      volume is not changed; while the drive is on, 1 click -> back to the watch. See usb_drive.h)
+//     (clock face: 1 click -> display off; hold 0.8 s still does nothing there)
 //     hold 0.8 s -> mute / un-mute
 //     display off: wakes the display
 //   USB cable attached: the watch also answers a serial REPL on its USB port (set the time from the computer, enter the
@@ -32,6 +33,10 @@ void init_hardware_button(void);
 
 // Single place that turns the panel (and touch input) on or off.
 void screen_set_on(bool on);
+
+// Software shutdown (Settings > Shut down): screen dark, then the PMU cuts the power. Returns at once.
+// Power back on with the power key. If the PMU keeps the supply up (USB attached) the watch just turns its display off.
+void watch_shutdown(void);
 
 // Charging screen on/off (saved in NVS, default on). Off: "screen off" on a charger is really dark.
 bool charge_screen_enabled(void);
