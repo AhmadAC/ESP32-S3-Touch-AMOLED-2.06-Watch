@@ -20,6 +20,8 @@
 //     never makes it jump. AXIS picks what moves it: ROLL, PITCH or YAW. ZERO makes the pose you hold right now
 //     the servo centre (90 deg). 1 degree of watch movement = 1 degree of servo, limited to 0..180.
 //     While GYRO is on, the slider and presets are locked (they just show the angle).
+//     INVERT flips the direction of the gyro (tilt up = servo down). It is remembered (NVS). Switching it while
+//     GYRO is on keeps the servo where it is.
 //   * MOTOR opens a second screen that drives a DC motor through the same receiver: FWD / STOP / REV buttons,
 //     a speed slider (0..100 %) and speed buttons (- / 25 / 50 / 75 / 100 / +). The watch sends a MOTOR packet every
 //     100 ms while that screen is open, and the motor is stopped when you go back to the servo screen, close the app
@@ -45,6 +47,7 @@ static const char *TAG = "APP_SERVO";
 #define SERVO_GPIO_MAX       48
 #define SERVO_NVS_NS         "smartwatch"
 #define SERVO_NVS_KEY        "servo_gpio"
+#define SERVO_NVS_INV        "servo_inv"
 
 #define LINK_TIMEOUT_US      2500000     // no STATUS for this long: link lost, search again
 #define DISCOVER_EVERY_US    100000
@@ -72,6 +75,7 @@ enum { G_OFF = 0, G_CALIB = 1, G_RUN = 2, G_MISSING = 3 };
 static volatile bool s_gyro_on = false;
 static volatile bool s_gyro_zero_req = false;
 static volatile bool s_gyro_zero_from_button = false;   // ZERO button = centre (90 deg); internal re-zero keeps the angle
+static volatile bool s_gyro_invert = false;      // INVERT: flip the gyro direction
 static volatile uint8_t s_gyro_axis = 0;         // 0 roll, 1 pitch, 2 yaw
 static volatile int s_gyro_state = G_OFF;
 static volatile int s_gyro_delta = 0;            // degrees from the neutral pose, for the readout
@@ -108,7 +112,7 @@ static lv_timer_t *s_timer = NULL;
 
 static lv_obj_t *s_slider, *s_angle_lbl, *s_gpio_lbl, *s_info_lbl, *s_gyro_read_lbl;
 static lv_obj_t *s_preset_btn[5];
-static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_axis_lbl;
+static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_axis_lbl, *s_inv_btn, *s_inv_lbl;
 static bool s_ui_gyro_locked = false;            // what the widgets currently show
 static char s_gpio_shown[12] = "";               // text currently on the GPIO label (avoid needless redraws)
 static lv_obj_t *s_edit_panel = NULL, *s_edit_gpio_lbl = NULL;
@@ -176,6 +180,25 @@ static void gpio_load(void) {
     s_gpio = g;
 }
 
+static void invert_load(void) {
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open(SERVO_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, SERVO_NVS_INV, &v);
+        nvs_close(h);
+    }
+    s_gyro_invert = (v != 0);
+}
+
+static void invert_save(void) {
+    nvs_handle_t h;
+    if (nvs_open(SERVO_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, SERVO_NVS_INV, s_gyro_invert ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
 static void gpio_save(uint8_t g) {
     nvs_handle_t h;
     if (nvs_open(SERVO_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
@@ -233,6 +256,7 @@ static void servo_task(void *arg) {
     float att0 = 0;                                  // pose (on the chosen axis) that maps to `base`
     float base = 90.f;                               // servo angle that the neutral pose maps to
     uint8_t last_axis = 0;
+    bool last_invert = s_gyro_invert;
     int64_t last_us = esp_timer_get_time();
     const robot_cfg_t *cfg = robot_cfg();
     int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time(), last_cmd = 0, last_motor = 0, last_probe = 0;
@@ -352,8 +376,10 @@ static void servo_task(void *arg) {
                         }
                         uint8_t ax = s_gyro_axis;
                         float sign = ax == 0 ? (float)cfg->roll_sign : (ax == 1 ? (float)cfg->pitch_sign : (float)cfg->yaw_sign);
-                        if (ax != last_axis) {      // new axis: keep the servo where it is
-                            base = (float)s_angle; att0 = att[ax]; last_axis = ax;
+                        bool inv = s_gyro_invert;
+                        if (inv) sign = -sign;      // INVERT button
+                        if (ax != last_axis || inv != last_invert) {   // new axis / flipped direction: keep the servo where it is
+                            base = (float)s_angle; att0 = att[ax]; last_axis = ax; last_invert = inv;
                         }
                         if (s_gyro_zero_req) {      // ZERO (or first run): this pose = `base`
                             att0 = att[ax];
@@ -484,6 +510,14 @@ static void axis_cb(lv_event_t *e) {
     (void)e;
     s_gyro_axis = (uint8_t)((s_gyro_axis + 1) % 3);
     lv_label_set_text(s_axis_lbl, AXIS_NAMES[s_gyro_axis]);
+}
+
+static void invert_cb(lv_event_t *e) {
+    (void)e;
+    s_gyro_invert = !s_gyro_invert;
+    invert_save();
+    lv_label_set_text(s_inv_lbl, s_gyro_invert ? "INV ON" : "INV OFF");
+    lv_obj_set_style_bg_color(s_inv_btn, s_gyro_invert ? lv_color_hex(0xEF6C00) : lv_color_hex(0x2A3342), 0);
 }
 
 static void zero_cb(lv_event_t *e) {
@@ -786,6 +820,7 @@ void apps_open_servo(lv_event_t *e) {
     s_motor_panel = NULL;
     s_gyro_on = false; s_gyro_zero_req = false; s_gyro_zero_from_button = false;
     s_gyro_state = G_OFF; s_gyro_delta = 0; s_ui_gyro_locked = false;
+    invert_load();
 
     robot_link_set_rx_cb(on_rx);
     s_link_ok = (robot_link_open(ROBOT_SERVO) == ESP_OK);
@@ -825,13 +860,17 @@ void apps_open_servo(lv_event_t *e) {
     lv_obj_add_event_cb(mb, motor_open_cb, LV_EVENT_CLICKED, NULL);
 
     // GYRO / AXIS / ZERO
-    s_gyro_btn = apps_button(root, 15, 354, 140, 54, lv_color_hex(0x2A3342), "GYRO OFF", &lv_font_montserrat_20);
+    s_gyro_btn = apps_button(root, 15, 354, 90, 54, lv_color_hex(0x2A3342), "GYRO OFF", &lv_font_montserrat_14);
     s_gyro_lbl = lv_obj_get_child(s_gyro_btn, 0);
     lv_obj_add_event_cb(s_gyro_btn, gyro_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *ab = apps_button(root, 163, 354, 110, 54, lv_color_hex(0x2A3342), AXIS_NAMES[s_gyro_axis], &lv_font_montserrat_20);
+    lv_obj_t *ab = apps_button(root, 111, 354, 84, 54, lv_color_hex(0x2A3342), AXIS_NAMES[s_gyro_axis], &lv_font_montserrat_14);
     s_axis_lbl = lv_obj_get_child(ab, 0);
     lv_obj_add_event_cb(ab, axis_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *zb = apps_button(root, 281, 354, 114, 54, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_20);
+    s_inv_btn = apps_button(root, 201, 354, 98, 54, s_gyro_invert ? lv_color_hex(0xEF6C00) : lv_color_hex(0x2A3342),
+                            s_gyro_invert ? "INV ON" : "INV OFF", &lv_font_montserrat_14);
+    s_inv_lbl = lv_obj_get_child(s_inv_btn, 0);
+    lv_obj_add_event_cb(s_inv_btn, invert_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *zb = apps_button(root, 305, 354, 90, 54, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_14);
     lv_obj_add_event_cb(zb, zero_cb, LV_EVENT_CLICKED, NULL);
     s_gyro_read_lbl = label(root, "", &lv_font_montserrat_14, lv_color_white(), 15, 414, 380);
 

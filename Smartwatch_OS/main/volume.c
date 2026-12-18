@@ -3,6 +3,7 @@
 #include "nvs.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 
 static const char *TAG = "VOLUME";
 
@@ -25,6 +26,7 @@ void volume_init(void) {
         nvs_close(h);
     }
     ESP_LOGI(TAG, "Volume restored: %d%%", s_pct);
+    esp_register_shutdown_handler(volume_flush);   // esp_restart() (reboot, flash mode, ...) also writes a pending level
 }
 
 int  volume_get(void)       { return s_pct; }
@@ -57,8 +59,7 @@ uint8_t volume_dac_reg(void) {
                      ((VOLUME_DAC_REG_MAX - VOLUME_DAC_REG_MIN) * s_pct) / 100);
 }
 
-void volume_tick(uint32_t now) {
-    if (!s_dirty || (uint32_t)(now - s_dirty_ms) < SAVE_DELAY_MS) return;
+static void save_now(void) {
     s_dirty = false;
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
@@ -67,4 +68,13 @@ void volume_tick(uint32_t now) {
         nvs_close(h);
         ESP_LOGI(TAG, "Volume saved: %d%%", s_pct);
     }
+}
+
+void volume_tick(uint32_t now) {
+    if (!s_dirty || (uint32_t)(now - s_dirty_ms) < SAVE_DELAY_MS) return;
+    save_now();
+}
+
+void volume_flush(void) {
+    if (s_dirty) save_now();
 }

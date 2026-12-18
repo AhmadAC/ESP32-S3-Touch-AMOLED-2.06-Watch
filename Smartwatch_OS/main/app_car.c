@@ -14,6 +14,8 @@
 //               * Tap the readout line (right of SPEED) to switch the steering axis ROLL <-> YAW.
 //               * STOP, Back, an IMU read failure, or switching GYRO off all stop the car immediately.
 //               * Flip an axis with roll_sign / pitch_sign / yaw_sign = -1 in /sdcard/robot.cfg.
+//               * INVERT flips the direction of both gyro axes (tilt forward = reverse, roll left = steer right).
+//                 It is remembered (NVS) across app opens and reboots.
 //               The touch direction buttons are ignored while GYRO is on (STOP still works, and also
 //               switches GYRO off). Speed slider = the speed at full tilt.
 #include "apps_hub.h"
@@ -21,6 +23,7 @@
 #include "qmi8658.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <math.h>
@@ -51,6 +54,7 @@ static bool s_latch = false;
 
 static volatile bool    s_gyro_on = false;     // user wants gyro control
 static volatile bool    s_zero_req = false;    // ZERO pressed
+static volatile bool    s_invert = false;      // INVERT: flip both gyro axes
 static volatile bool    s_steer_yaw = false;   // false: steer with roll, true: steer with yaw
 static volatile int     s_gyro_state = G_OFF;
 static volatile int8_t  s_g_pitch = 0, s_g_steer = 0;   // neutral-relative angles, for the readout
@@ -59,8 +63,30 @@ static volatile bool s_run = false;
 static TaskHandle_t s_task = NULL;
 static lv_timer_t *s_timer = NULL;
 static lv_obj_t *s_lights_btn, *s_lights_lbl, *s_mode_lbl, *s_speed_lbl;
-static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_read_lbl;
+static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_read_lbl, *s_inv_btn, *s_inv_lbl;
 static bool s_link_ok = false;
+
+#define CAR_NVS_NS   "smartwatch"
+#define CAR_NVS_INV  "car_inv"
+
+static void invert_load(void) {
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open(CAR_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, CAR_NVS_INV, &v);
+        nvs_close(h);
+    }
+    s_invert = (v != 0);
+}
+
+static void invert_save(void) {
+    nvs_handle_t h;
+    if (nvs_open(CAR_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, CAR_NVS_INV, s_invert ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
 
 static void update_cmd(void) {
     if (s_thr > 0) s_cmd = 1;
@@ -151,6 +177,13 @@ static void zero_cb(lv_event_t *e) {
     if (s_gyro_on) s_zero_req = true;
 }
 
+static void invert_cb(lv_event_t *e) {
+    (void)e;
+    s_invert = !s_invert;
+    invert_save();
+    if (s_gyro_on) { stop_all(); s_zero_req = true; }   // flipped direction: re-centre so the car does not lurch
+}
+
 static void axis_cb(lv_event_t *e) {
     (void)e;
     s_steer_yaw = !s_steer_yaw;
@@ -235,8 +268,9 @@ static void car_task(void *arg) {
                         roll0 = roll; pitch0 = pitch; yaw0 = yaw;
                         s_zero_req = false; zero_pending = false;
                     }
-                    float p  = (pitch - pitch0) * cfg->pitch_sign;
-                    float st = s_steer_yaw ? (yaw - yaw0) * cfg->yaw_sign : (roll - roll0) * cfg->roll_sign;
+                    float inv = s_invert ? -1.0f : 1.0f;                // INVERT button: flip both axes
+                    float p  = (pitch - pitch0) * cfg->pitch_sign * inv;
+                    float st = (s_steer_yaw ? (yaw - yaw0) * cfg->yaw_sign : (roll - roll0) * cfg->roll_sign) * inv;
                     s_g_pitch = clamp_deg(p);
                     s_g_steer = clamp_deg(st);
                     int sp = s_speed;
@@ -281,6 +315,9 @@ static void ui_timer_cb(lv_timer_t *t) {
     bool on = s_gyro_on;
     lv_label_set_text(s_gyro_lbl, on ? "GYRO: ON" : "GYRO: OFF");
     lv_obj_set_style_bg_color(s_gyro_btn, on ? lv_color_hex(0x2E7D32) : lv_color_hex(0x2A3342), 0);
+    bool inv = s_invert;
+    lv_label_set_text(s_inv_lbl, inv ? "INVERT: ON" : "INVERT: OFF");
+    lv_obj_set_style_bg_color(s_inv_btn, inv ? lv_color_hex(0xEF6C00) : lv_color_hex(0x2A3342), 0);
 
     const char *axis = s_steer_yaw ? "Yaw" : "Roll";
     if (!s_link_ok) { lv_label_set_text(s_read_lbl, "RADIO ERROR"); return; }
@@ -337,6 +374,7 @@ void apps_open_car(lv_event_t *e) {
     s_latch = false;
     s_lights = 0;
     s_gyro_on = false; s_zero_req = false; s_steer_yaw = false; s_gyro_state = G_OFF;
+    invert_load();
     s_g_pitch = s_g_steer = 0;
     stop_all();
 
@@ -386,11 +424,15 @@ void apps_open_car(lv_event_t *e) {
     lv_label_set_text(s_mode_lbl, "MODE: HOLD");
     lv_obj_add_event_cb(mb, mode_cb, LV_EVENT_CLICKED, NULL);
 
-    s_gyro_btn = apps_button(root, 15, 438, 200, 56, lv_color_hex(0x2A3342), "GYRO: OFF", &lv_font_montserrat_20);
+    s_gyro_btn = apps_button(root, 15, 438, 118, 56, lv_color_hex(0x2A3342), "GYRO: OFF", &lv_font_montserrat_14);
     s_gyro_lbl = lv_obj_get_child(s_gyro_btn, 0);
     lv_obj_add_event_cb(s_gyro_btn, gyro_cb, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *zb = apps_button(root, 225, 438, 170, 56, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_20);
+    s_inv_btn = apps_button(root, 143, 438, 124, 56, lv_color_hex(0x2A3342), "INVERT: OFF", &lv_font_montserrat_14);
+    s_inv_lbl = lv_obj_get_child(s_inv_btn, 0);
+    lv_obj_add_event_cb(s_inv_btn, invert_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *zb = apps_button(root, 277, 438, 118, 56, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_14);
     lv_obj_add_event_cb(zb, zero_cb, LV_EVENT_CLICKED, NULL);
 
     s_run = s_link_ok;

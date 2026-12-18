@@ -6,6 +6,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "nvs.h"
 
 static const char *TAG = "BRIGHT";
@@ -62,6 +63,10 @@ static void save_now(void) {
     }
 }
 
+void brightness_flush(void) {
+    if (s_dirty) save_now();
+}
+
 static void save_timer_cb(void *arg) {
     (void)arg;
     if (s_dirty) save_now();
@@ -89,6 +94,7 @@ void brightness_init(void) {
     s_pct = clamp_pct((int)v);
     const esp_timer_create_args_t a = { .callback = save_timer_cb, .name = "bright_save" };
     if (esp_timer_create(&a, &s_save_timer) != ESP_OK) s_save_timer = NULL;
+    esp_register_shutdown_handler(brightness_flush);   // esp_restart() also writes a level changed in the last 1.5 s
     ESP_LOGI(TAG, "saved brightness %d%% (BSP brightness %s)", s_pct, brightness_supported() ? "available" : "NOT available");
 }
 

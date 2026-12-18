@@ -107,6 +107,7 @@ void screen_set_on(bool on) {
         s_chg_full_off = false;
         brightness_panel_sleep(false);         // wake the panel BEFORE anything is drawn, or the repaint is lost
         low_power_exit();
+        ui_clock_refresh_now();                // LVGL ran no timers while dark: show the CURRENT time before the first lit frame
         ui_charge_screen_show(false);          // the charging display (screen "off" on a charger) goes away
         ui_full_repaint();
         vTaskDelay(pdMS_TO_TICKS(80));
@@ -140,6 +141,8 @@ static volatile bool s_shutdown_busy = false;
 static void shutdown_task(void *arg) {
     (void)arg;
     ESP_LOGW(TAG, "Shutdown requested -> PMU power off");
+    volume_flush();                                // settings changed in the last 1.5 s are still waiting for their flash write
+    brightness_flush();
     vTaskDelay(pdMS_TO_TICKS(400));                // let the "Shutting down" label reach the panel
     brightness_backlight_off();
     vTaskDelay(pdMS_TO_TICKS(100));

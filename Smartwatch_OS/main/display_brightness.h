@@ -17,6 +17,7 @@
 #define BRIGHTNESS_DEFAULT  25
 
 void brightness_init(void);                 // loads the saved level from NVS (call once, after nvs_flash_init)
+void brightness_flush(void);                // write a pending (not yet saved) level now: before shutdown / restart
 int  brightness_get(void);                  // current level in percent
 bool brightness_set(int percent, bool save);// applies it now; save = remember it (written to flash after ~1.5 s of quiet)
 bool brightness_supported(void);            // false if the board support package has no bsp_display_brightness_set()

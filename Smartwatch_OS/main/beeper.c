@@ -30,11 +30,11 @@ static volatile bool     s_stop = true;
 static volatile uint32_t s_deadline_ms;
 static TaskHandle_t      s_task = NULL;
 static lv_obj_t         *s_overlay = NULL;
-static volatile int      s_ovl_en = -1;         // -1 = not read from NVS yet; default on
+static volatile int      s_ovl_en = -1;         // -1 = not read from NVS yet; default off
 
 bool beeper_overlay_enabled(void) {
     if (s_ovl_en < 0) {
-        uint8_t v = 1;
+        uint8_t v = 0;                              // default: OFF (nothing saved yet)
         nvs_handle_t h;
         if (nvs_open("smartwatch", NVS_READONLY, &h) == ESP_OK) { nvs_get_u8(h, "beep_ovl", &v); nvs_close(h); }
         s_ovl_en = v ? 1 : 0;

@@ -16,8 +16,8 @@ bool phone_link_ble_connected(void);   // a phone is connected over BLE right no
 bool phone_link_ble_up(void);    // NimBLE host is running and synced (camera_ble shares it)
 void phone_link_status_changed(void);   // push the status JSON to a connected phone (e.g. the beeper stopped)
 
-// Bluetooth on/off (Settings). OFF at boot: the NimBLE host and controller are not even started until the user
-// switches Bluetooth on. The choice is saved in NVS. phone_link_bt_set() returns at once; the switch happens in a
+// Bluetooth on/off (Settings). ON by default; if the user switched it off, the NimBLE host and controller are not even
+// started at boot until Bluetooth is switched on again. The choice is saved in NVS. phone_link_bt_set() returns at once; the switch happens in a
 // background task (phone_link_bt_busy() is true meanwhile).
 bool phone_link_bt_enabled(void);
 void phone_link_bt_set(bool on);

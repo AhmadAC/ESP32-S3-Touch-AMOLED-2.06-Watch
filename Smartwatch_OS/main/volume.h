@@ -26,6 +26,7 @@ int     volume_step(int delta_pct);        // returns the new level
 bool    volume_toggle_mute(void);          // returns true if now muted
 uint8_t volume_dac_reg(void);              // value for ES8311 register 0x32
 void    volume_tick(uint32_t now_ms);      // call regularly: debounced NVS save
+void    volume_flush(void);                // write a pending (not yet saved) level to NVS now: before shutdown / restart
 
 // Implemented in file_explorer.c: pushes the current level/mute to the codec
 // (no-op until the codec has been initialised by the first playback).

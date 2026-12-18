@@ -59,7 +59,7 @@ static volatile bool s_bt_want = false;      // Bluetooth switched on (Settings)
 static volatile bool s_bt_busy = false;      // a switch is in progress
 
 static bool load_bt_pref(void) {
-    nvs_handle_t h; uint8_t v = 0;
+    nvs_handle_t h; uint8_t v = 1;                // default: ON (nothing saved yet); a saved choice overrides it
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) { nvs_get_u8(h, "bt_en", &v); nvs_close(h); }
     return v != 0;
 }
@@ -1358,9 +1358,9 @@ void phone_link_start(void) {
     xTaskCreate(wifi_report_task, "pl_wrep", 4096, NULL, 3, &s_wrep_task);
     wifi_app_set_event_cb(on_wifi_event);
     http_start();
-    s_bt_want = load_bt_pref();                // Bluetooth is OFF unless the user switched it on in Settings
+    s_bt_want = load_bt_pref();                // Bluetooth is ON unless the user switched it off in Settings (saved in NVS)
     if (s_bt_want) { if (!ble_start()) s_bt_want = false; }
-    else ESP_LOGI(TAG, "Bluetooth is OFF (enable it in Settings)");
+    else ESP_LOGI(TAG, "Bluetooth is OFF (switched off in Settings)");
 }
 
 // ---- Bluetooth on/off from the Settings screen ----

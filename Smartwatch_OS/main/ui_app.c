@@ -704,11 +704,6 @@ static void btn_back_tools_cb(lv_event_t * e) {
     schedule_full_repaint(150);
 }
 
-static void tile_click_cb(lv_event_t * e) {
-    (void)e;
-    lv_obj_set_tile(tv, tile_launcher, LV_ANIM_ON);
-}
-
 // Tap on the clock face: straight to the home screen, no scroll animation.
 static void tile_clock_click_cb(lv_event_t * e) {
     (void)e;
@@ -1371,6 +1366,30 @@ static void update_battery_indicator(const battery_status_t * st) {
     lv_obj_set_style_bg_color(batt_tip, col, 0);
 }
 
+// Writes the current time into the clock digits (and rebuilds the digit outline when the text changed). LVGL lock held.
+// Called by the 50 ms poll timer while the screen is on, and by ui_clock_refresh_now() right before the screen is
+// switched on: while the screen is off LVGL's timers are stopped, so without that the digits would still show the
+// time of the moment the screen went dark for the first frames after waking.
+static void clock_labels_update(void) {
+    time_t now; struct tm timeinfo; time(&now); localtime_r(&now, &timeinfo);
+    char h[8], m[8]; snprintf(h, sizeof(h), "%d", timeinfo.tm_hour); snprintf(m, sizeof(m), "%02d", timeinfo.tm_min);
+    static char last_h[8] = "", last_m[8] = "";
+    bool clock_text_changed = false;
+    if (label_clock_hours && strcmp(h, last_h) != 0) {
+        lv_label_set_text(label_clock_hours, h); snprintf(last_h, sizeof(last_h), "%s", h); clock_text_changed = true;
+    }
+    if (label_clock_minutes && strcmp(m, last_m) != 0) {
+        lv_label_set_text(label_clock_minutes, m); snprintf(last_m, sizeof(last_m), "%s", m); clock_text_changed = true;
+    }
+    if (clock_text_changed) clock_outline_refresh(false);     // rebuild the digit outline for the new time
+}
+
+void ui_clock_refresh_now(void) {
+    if (!bsp_display_lock(300)) return;
+    clock_labels_update();
+    bsp_display_unlock();
+}
+
 static void hardware_poll_timer_cb(lv_timer_t * timer) {
     (void)timer;
     uint16_t timeout_s = SCREEN_TIMEOUTS_S[s_timeout_idx];
@@ -1395,17 +1414,7 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
 
     if (display_guard_take_repaint()) lv_obj_invalidate(lv_screen_active());
 
-    time_t now; struct tm timeinfo; time(&now); localtime_r(&now, &timeinfo);
-    char h[8], m[8]; snprintf(h, sizeof(h), "%d", timeinfo.tm_hour); snprintf(m, sizeof(m), "%02d", timeinfo.tm_min);
-    static char last_h[8] = "", last_m[8] = "";
-    bool clock_text_changed = false;
-    if (label_clock_hours && strcmp(h, last_h) != 0) {
-        lv_label_set_text(label_clock_hours, h); snprintf(last_h, sizeof(last_h), "%s", h); clock_text_changed = true;
-    }
-    if (label_clock_minutes && strcmp(m, last_m) != 0) {
-        lv_label_set_text(label_clock_minutes, m); snprintf(last_m, sizeof(last_m), "%s", m); clock_text_changed = true;
-    }
-    if (clock_text_changed) clock_outline_refresh(false);     // rebuild the digit outline for the new time
+    clock_labels_update();
 
     int r_timer = get_reboot_timer();
     if (r_timer >= 0) {
@@ -1586,8 +1595,8 @@ void build_ui(void) {
     lv_obj_align(lbl_wifi, LV_ALIGN_TOP_MID, -40, 20);
 
     // --- SETTINGS TILE ---
-    lv_obj_add_flag(tile_settings, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(tile_settings, tile_click_cb, LV_EVENT_CLICKED, NULL);
+    // A tap on the empty space of the Settings tile does nothing (it used to jump back to the home screen).
+    // Leave with the Back button, a swipe or the hardware button.
 
     lbl_volume = lv_label_create(tile_settings);
     lv_obj_set_style_text_font(lbl_volume, &lv_font_montserrat_20, 0);

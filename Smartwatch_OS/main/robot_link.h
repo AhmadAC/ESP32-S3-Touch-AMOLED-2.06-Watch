@@ -42,6 +42,29 @@ typedef struct __attribute__((packed)) {
     int8_t  yaw;        // gyro-integrated, drifts slowly: press ZERO to re-centre
 } hand_packet_t;
 
+// Arm app (Robot Arm + Scissor Lift, see app_hand.c and robot_receivers/hand_receiver/hand_receiver.ino).
+// The watch speaks the SAME plain-text command language as the web control centre (index.html), only the
+// transport is ESP-NOW instead of BLE:
+//   DISCOVER  watch -> broadcast   text "hello"      (sent while the watch hops over the Wi-Fi channels)
+//   CMD       watch -> arm         one text command: "s1 90", "home", "offset s2 5", "cal_set 0 0 0 0", ...
+//   REPLY     arm -> watch         one or more '\n' separated lines: "HELLO:arm", "STATUS:s1=90,...", "CAL:0,0,0,0",
+//                                  "ACT:1=Home|...", "ACT_STATE:running=0,slot=0,loop=0", "AUTO_IDLE:0"
+// header.channel in a REPLY is the Wi-Fi channel the arm is on. The frame is ARM_PKT_HDR + len bytes long.
+#define ARM_PKT_DISCOVER   1
+#define ARM_PKT_CMD        2
+#define ARM_PKT_REPLY      3
+#define ARM_PKT_MAX        200
+#define ARM_PKT_HDR        6
+
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','A'
+    uint8_t type;       // ARM_PKT_*
+    uint8_t seq;
+    uint8_t channel;    // REPLY: Wi-Fi channel the arm is on
+    uint8_t len;        // number of valid bytes in data (0..ARM_PKT_MAX)
+    char    data[ARM_PKT_MAX];
+} arm_packet_t;
+
 // Servo app. One 8-byte packet type for everything:
 //   DISCOVER  watch -> broadcast   "is a servo receiver out there?"
 //   CMD       watch -> servo       angle (if SERVO_CMD_ANGLE_VALID) + the GPIO the servo should drive

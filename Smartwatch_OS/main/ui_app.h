@@ -23,6 +23,7 @@ void ui_notify_volume_changed(void);  // refresh slider + show the volume pop-up
 void ui_full_repaint(void);           // invalidate the whole screen (+ a second pass 300 ms later)
 void ui_user_activity(void);          // reset the screen-off inactivity timer
 void ui_set_input_enabled(bool on);   // enable/disable touch (off while the screen is dark)
+void ui_clock_refresh_now(void);      // put the current time into the clock digits NOW (call before the screen is switched on)
 
 // Power-button helpers (hardware_button.c)
 bool ui_is_launcher_home(void);       // the app grid is showing (no app / overlay open); false on the clock face
