@@ -619,7 +619,7 @@ static void show_toast(const char * msg) {
 void action_open_clock(lv_event_t * e) {
     (void)e;
     vlog_trace("UI", "launcher: Clock tapped");
-    lv_obj_set_tile(tv, tile_clock, LV_ANIM_ON);
+    lv_obj_set_tile(tv, tile_clock, LV_ANIM_OFF);      // appears at once, no slide
 }
 
 void action_open_settings(lv_event_t * e) {
@@ -656,12 +656,6 @@ void action_custom_action(lv_event_t * e) {
 static void btn_back_settings_cb(lv_event_t * e) {
     (void)e;
     lv_obj_set_tile(tv, tile_launcher, LV_ANIM_ON);
-}
-
-static void btn_flash_cb(lv_event_t * e) {
-    (void)e;
-    vlog_trace("UI", "Settings: Flash tapped -> restart into the bootloader");
-    usb_console_request_bootloader();       // shows "Flash mode", then restarts into the ROM download mode
 }
 
 // Shut down: first tap arms the button ("Tap again to confirm", red), a second tap within 3 s powers the watch off.
@@ -1323,6 +1317,12 @@ static void create_battery_indicator(void) {
     lv_obj_align(batt_fill, LV_ALIGN_LEFT_MID, 0, 0);
 
     lbl_battery = lv_label_create(batt_cont);
+    // black rounded plate behind the number and "%" so it stays readable on any background
+    lv_obj_set_style_bg_color(lbl_battery, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(lbl_battery, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(lbl_battery, 8, 0);
+    lv_obj_set_style_pad_hor(lbl_battery, 7, 0);
+    lv_obj_set_style_pad_ver(lbl_battery, 2, 0);
     lv_obj_set_style_text_font(lbl_battery, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(lbl_battery, lv_color_white(), 0);
     lv_label_set_text(lbl_battery, "--%");
@@ -1613,7 +1613,7 @@ void build_ui(void) {
     lv_obj_add_event_cb(slider_volume, slider_volume_cb, LV_EVENT_VALUE_CHANGED, NULL);
     volume_label_refresh();
 
-    const int BH = 36, STEP = 38;                 // 9 buttons (incl. Back, Flash and Shut down) must fit under the volume slider (502 px)
+    const int BH = 36, STEP = 38;                 // 8 buttons (incl. Back and Shut down) must fit under the volume slider (502 px)
     int by = 138;
 
     btn_wifi_toggle = lv_button_create(tile_settings);
@@ -1689,20 +1689,6 @@ void build_ui(void) {
     lv_obj_set_style_text_color(lbl_back_settings, lv_color_white(), 0);
     lv_obj_center(lbl_back_settings);
     lv_obj_add_event_cb(btn_back_settings, btn_back_settings_cb, LV_EVENT_CLICKED, NULL);
-    by += STEP;
-
-    // Flash: restarts the watch straight into the ROM bootloader (download mode), so it can be flashed from the
-    // computer without the PWR 5 s / BOOT dance. Last button on the screen on purpose.
-    lv_obj_t * btn_flash = lv_button_create(tile_settings);
-    lv_obj_set_size(btn_flash, 240, BH);
-    lv_obj_set_style_bg_color(btn_flash, lv_color_make(150, 85, 0), 0);
-    lv_obj_align(btn_flash, LV_ALIGN_TOP_MID, 0, by);
-
-    lv_obj_t * lbl_flash = lv_label_create(btn_flash);
-    lv_label_set_text(lbl_flash, LV_SYMBOL_DOWNLOAD " Flash");
-    lv_obj_set_style_text_color(lbl_flash, lv_color_white(), 0);
-    lv_obj_center(lbl_flash);
-    lv_obj_add_event_cb(btn_flash, btn_flash_cb, LV_EVENT_CLICKED, NULL);
     by += STEP;
 
     // Shut down: powers the watch off through the PMU (no need to hold the power key). Two taps, see btn_shutdown_cb.

@@ -10,7 +10,9 @@
 #include "app_notify.h"
 #include "cjk_font.h"
 #include "hardware_button.h"
+#include "low_power.h"
 #include "ui_app.h"
+#include "notify_dbg.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,7 +117,7 @@ static int store_find_locked(uint32_t uid) {
 // The notification attributes in s_cur are complete and the app is known: filter, store, maybe pop up.
 static void finish_notif_locked(void) {
     int ai = s_cur.appid[0] ? app_register_locked(s_cur.appid, NULL) : -1;
-    if (ai >= 0 && s_apps[ai].muted) { ESP_LOGI(TAG, "muted app %s: dropped", s_cur.appid); return; }
+    if (ai >= 0 && s_apps[ai].muted) { ESP_LOGI(TAG, "muted app %s: dropped", s_cur.appid); ndbg("ANCS notif uid=%u app=%s DROPPED: app is muted", (unsigned)s_cur.uid, s_cur.appid); return; }
 
     ancs_notif_t n;
     memset(&n, 0, sizeof(n));
@@ -152,6 +154,9 @@ static void finish_notif_locked(void) {
         if (s_wrk) xTaskNotifyGive(s_wrk);
     }
     ESP_LOGI(TAG, "notif %u [%s] \"%s\"", (unsigned)n.uid, n.app, n.title);
+    ndbg("ANCS notif uid=%u STORED app=%s(%s) flags=0x%02X cat=%u new=%d silent=%d popup=%d title_len=%u body_len=%u",
+         (unsigned)n.uid, n.app, n.appid, n.flags, n.category, is_new, !!(n.flags & ANCS_FLAG_SILENT),
+         (is_new && !(n.flags & ANCS_FLAG_SILENT)), (unsigned)strlen(n.title), (unsigned)strlen(n.body));
 }
 
 // ---- public getters --------------------------------------------------------------------------
@@ -329,6 +334,7 @@ static void pump(void) {
     uint16_t conn = s_conn, h = s_cp_val;
     UNLOCK();
     int rc = ble_gattc_write_flat(conn, h, req, (uint16_t)n, on_cp_write, NULL);
+    ndbg("ANCS get-notif-attrs uid=%u sent rc=%d", (unsigned)s_cur_uid, rc);
     if (rc != 0) {
         ESP_LOGW(TAG, "control point write rc=%d", rc);
         LOCK(); if (s_req == REQ_NOTIF) s_req = REQ_NONE; UNLOCK();
@@ -340,6 +346,7 @@ static int on_cp_write(uint16_t conn, const struct ble_gatt_error *err, struct b
     (void)conn; (void)attr; (void)arg;
     if (err->status == 0) return 0;                          // answer follows on the Data Source
     ESP_LOGW(TAG, "control point error %d", err->status);
+    ndbg("ANCS control point write ERROR status=%d (0x%X)", err->status, (unsigned)err->status);
     LOCK();
     req_t r = s_req;
     if (r == REQ_NOTIF) s_req = REQ_NONE;
@@ -351,10 +358,12 @@ static int on_cp_write(uint16_t conn, const struct ble_gatt_error *err, struct b
 // ---- Data Source / Notification Source ---------------------------------------------------------
 static void on_ds(const uint8_t *d, size_t n) {
     bool want_app = false;
+    ndbg_hex("ANCS DS rx", d, n);
     LOCK();
     if (s_req == REQ_NONE) { UNLOCK(); return; }
     if (s_ds_len + n > sizeof(s_ds)) {
         ESP_LOGW(TAG, "data source overflow");
+        ndbg("ANCS data source OVERFLOW (have %u + %u)", (unsigned)s_ds_len, (unsigned)n);
         bool was_app = (s_req == REQ_APP);
         if (!was_app) s_req = REQ_NONE;                      // (an app lookup is finished by app_lookup_failed)
         UNLOCK();
@@ -367,7 +376,9 @@ static void on_ds(const uint8_t *d, size_t n) {
     if (s_req == REQ_NOTIF) {
         ancs_ds_result_t r = ancs_proto_parse_notif_attrs(s_ds, s_ds_len, &s_cur);
         if (r == ANCS_DS_NEED_MORE) { UNLOCK(); return; }
-        if (r == ANCS_DS_ERROR || s_cur.uid != s_cur_uid) { s_req = REQ_NONE; UNLOCK(); pump(); return; }
+        if (r == ANCS_DS_ERROR || s_cur.uid != s_cur_uid) {
+            ndbg("ANCS DS parse %s (got uid=%u expected %u): notification skipped", r == ANCS_DS_ERROR ? "ERROR" : "UID MISMATCH", (unsigned)s_cur.uid, (unsigned)s_cur_uid);
+            s_req = REQ_NONE; UNLOCK(); pump(); return; }
         if (s_cur.appid[0] && app_find_locked(s_cur.appid) < 0) {
             s_req = REQ_APP; s_ds_len = 0; s_req_ms = now_ms();   // unknown app: ask iOS for its name first
             want_app = true;
@@ -390,7 +401,10 @@ static void on_ds(const uint8_t *d, size_t n) {
 
 static void on_ns(const uint8_t *d, size_t n) {
     ancs_ns_event_t ev;
-    if (!ancs_proto_parse_ns(d, n, &ev)) return;
+    ndbg_hex("ANCS NS rx", d, n);
+    if (!ancs_proto_parse_ns(d, n, &ev)) { ndbg("ANCS NS packet NOT parsed (ignored)"); return; }
+    ndbg("ANCS NS event=%u uid=%u flags=0x%02X cat=%u%s", ev.event, (unsigned)ev.uid, ev.flags, ev.category,
+         (ev.event != ANCS_EVT_REMOVED && (ev.flags & ANCS_FLAG_PREEXISTING)) ? "  -> PREEXISTING backlog, skipped" : "");
     LOCK();
     if (ev.event == ANCS_EVT_REMOVED) {                      // dismissed / answered on the iPhone
         int i = store_find_locked(ev.uid);
@@ -404,6 +418,7 @@ static void on_ns(const uint8_t *d, size_t n) {
             s_qn++;
         } else if (!dup) {
             ESP_LOGW(TAG, "request queue full: notification %u skipped", (unsigned)ev.uid);
+            ndbg("ANCS request queue FULL: uid=%u skipped", (unsigned)ev.uid);
         }
     }
     UNLOCK();
@@ -416,6 +431,7 @@ static int on_disc_dsc(uint16_t conn, const struct ble_gatt_error *err, uint16_t
 
 static void denied(const char *why) {
     ESP_LOGW(TAG, "ANCS not available: %s", why);
+    ndbg("ANCS DENIED: %s (disc_retry=%d, next retry in %s)", why, s_disc_retry, s_disc_retry < 6 ? "8 s" : "30 s");
     LOCK();
     s_state = ST_DENIED;
     s_retry_at_ms = now_ms() + (s_disc_retry < 6 ? 8000 : 30000);   // quick at first, then every 30 s
@@ -446,16 +462,19 @@ static int on_subscribed(uint16_t conn, const struct ble_gatt_error *err, struct
     int which = (int)(intptr_t)arg;
     if (err->status != 0) {
         ESP_LOGW(TAG, "subscribe(%d) failed: %d", which, err->status);
+        ndbg("ANCS subscribe(%s) FAILED status=%d (0x%X) auth_err=%d sec_retry=%d", which == 2 ? "DataSource" : "NotifSource", err->status, (unsigned)err->status, is_auth_err(err->status), s_sec_retry);
         if (is_auth_err(err->status) && s_sec_retry++ < 2) { ble_gap_security_initiate(conn); return 0; }
         denied("subscribe refused (allow notifications for this device in iOS Bluetooth settings)");
         return 0;
     }
+    ndbg("ANCS subscribed %s OK", which == 2 ? "DataSource" : "NotifSource");
     if (which == 2) { find_cccd(conn, 0); return 0; }
     LOCK();
     s_state = ST_READY;
     s_disc_retry = 0;
     UNLOCK();
     ESP_LOGI(TAG, "ANCS ready");
+    ndbg("ANCS READY: subscribed to Notification Source + Data Source (ns=%u ds=%u cp=%u)", s_ns_val, s_ds_val, s_cp_val);
     pump();
     return 0;
 }
@@ -491,6 +510,7 @@ static int on_disc_chr(uint16_t conn, const struct ble_gatt_error *err, const st
         }
         return 0;
     }
+    ndbg("ANCS characteristics done status=%d ns=%u cp=%u ds=%u", err->status, s_ns_val, s_cp_val, s_ds_val);
     if (err->status == BLE_HS_EDONE && s_ns_val && s_cp_val && s_ds_val) {
         find_cccd(conn, 2);
     } else {
@@ -501,6 +521,7 @@ static int on_disc_chr(uint16_t conn, const struct ble_gatt_error *err, const st
 
 static int on_disc_svc(uint16_t conn, const struct ble_gatt_error *err, const struct ble_gatt_svc *svc, void *arg) {
     (void)arg;
+    ndbg("ANCS service discovery status=%d (0x%X) found=%d", err->status, (unsigned)err->status, s_svc_found);
     if (err->status == 0) { s_svc_start = svc->start_handle; s_svc_end = svc->end_handle; s_svc_found = true; return 0; }
     if (err->status == BLE_HS_EDONE && s_svc_found) {
         s_nchr = 0;
@@ -518,6 +539,7 @@ static void start_discovery(void) {
     uint16_t conn = s_conn;
     if (conn == BLE_HS_CONN_HANDLE_NONE) { UNLOCK(); return; }
     s_state = ST_DISCOVER;
+    ndbg("ANCS discovery START conn=%u", conn);
     s_svc_found = false;
     s_ns_cccd = s_ds_cccd = 0;
     s_ns_val = s_cp_val = s_ds_val = 0;
@@ -528,8 +550,68 @@ static void start_discovery(void) {
 // ================================================================================================
 // GAP events of the phone connection (called from phone_link.c's gap callback, host task)
 // ================================================================================================
+static void dbg_gap(struct ble_gap_event *ev) {
+    struct ble_gap_conn_desc d;
+    uint16_t h = BLE_HS_CONN_HANDLE_NONE;
+    switch (ev->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        ndbg("GAP CONNECT status=%d handle=%u", ev->connect.status, ev->connect.conn_handle);
+        h = ev->connect.conn_handle; break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        ndbg("GAP DISCONNECT reason=%d (0x%X; 0x208=link timeout 0x213=phone hung up 0x216=we hung up) handle=%u was: enc=%d bonded=%d itvl=%u lat=%u timeout=%u",
+             ev->disconnect.reason, (unsigned)ev->disconnect.reason, ev->disconnect.conn.conn_handle,
+             ev->disconnect.conn.sec_state.encrypted, ev->disconnect.conn.sec_state.bonded,
+             ev->disconnect.conn.conn_itvl, ev->disconnect.conn.conn_latency, ev->disconnect.conn.supervision_timeout);
+        return;
+    case BLE_GAP_EVENT_CONN_UPDATE:
+        ndbg("GAP CONN_UPDATE status=%d handle=%u", ev->conn_update.status, ev->conn_update.conn_handle);
+        h = ev->conn_update.conn_handle; break;
+    case BLE_GAP_EVENT_CONN_UPDATE_REQ:
+        ndbg("GAP CONN_UPDATE_REQ (iPhone asks) itvl=%u-%u lat=%u timeout=%u", ev->conn_update_req.peer_params->itvl_min,
+             ev->conn_update_req.peer_params->itvl_max, ev->conn_update_req.peer_params->latency,
+             ev->conn_update_req.peer_params->supervision_timeout);
+        return;
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        ndbg("GAP ENC_CHANGE status=%d (0=encrypted OK) handle=%u", ev->enc_change.status, ev->enc_change.conn_handle);
+        h = ev->enc_change.conn_handle; break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+        ndbg("GAP REPEAT_PAIRING: iPhone and watch disagree about the bond -> old bond deleted, pairing again");
+        return;
+    case BLE_GAP_EVENT_IDENTITY_RESOLVED:
+        ndbg("GAP IDENTITY_RESOLVED");
+        return;
+    case BLE_GAP_EVENT_MTU:
+        ndbg("GAP MTU handle=%u mtu=%u", ev->mtu.conn_handle, ev->mtu.value);
+        return;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        ndbg("GAP ADV_COMPLETE (fast advertising window over -> slow advertising if nobody connected)");
+        return;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        ndbg("GAP SUBSCRIBE attr=%u notify=%d", ev->subscribe.attr_handle, ev->subscribe.cur_notify);
+        return;
+    case BLE_GAP_EVENT_NOTIFY_RX:
+        ndbg("GAP NOTIFY_RX attr=%u len=%u %s (ns=%u ds=%u)", ev->notify_rx.attr_handle,
+             ev->notify_rx.om ? (unsigned)OS_MBUF_PKTLEN(ev->notify_rx.om) : 0u,
+             ev->notify_rx.attr_handle == s_ns_val ? "=NotifSource" : ev->notify_rx.attr_handle == s_ds_val ? "=DataSource" : "=other",
+             s_ns_val, s_ds_val);
+        return;
+    default:
+        ndbg("GAP event type=%d", ev->type);
+        return;
+    }
+    if (h != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(h, &d) == 0) {
+        int bonds = -1;
+        ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &bonds);
+        ndbg("   link: enc=%d auth=%d bonded=%d itvl=%u(x1.25ms) lat=%u timeout=%u(x10ms) peer=%02X:%02X:%02X:%02X:%02X:%02X type=%u stored_bonds=%d",
+             d.sec_state.encrypted, d.sec_state.authenticated, d.sec_state.bonded, d.conn_itvl, d.conn_latency,
+             d.supervision_timeout, d.peer_ota_addr.val[5], d.peer_ota_addr.val[4], d.peer_ota_addr.val[3],
+             d.peer_ota_addr.val[2], d.peer_ota_addr.val[1], d.peer_ota_addr.val[0], d.peer_ota_addr.type, bonds);
+    }
+}
+
 void ancs_on_gap_event(struct ble_gap_event *ev) {
     if (!ev || !s_mx) return;
+    dbg_gap(ev);
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (ev->connect.status != 0) return;
@@ -608,8 +690,8 @@ static void worker(void *arg) {
         if (s_state == ST_DENIED && s_conn != BLE_HS_CONN_HANDLE_NONE &&
             (int32_t)(now_ms() - s_retry_at_ms) > 0) { if (s_disc_retry < 6) s_disc_retry++; retry_disc = true; }
         UNLOCK();
-        if (timed_out) { ESP_LOGW(TAG, "request timed out"); if (was_app) app_lookup_failed(); }
-        if (retry_disc) start_discovery();     // e.g. the user just switched "Show Notifications" on in iOS
+        if (timed_out) { ndbg("ANCS request TIMED OUT after %d ms (iPhone did not answer)", REQ_TIMEOUT_MS); ESP_LOGW(TAG, "request timed out"); if (was_app) app_lookup_failed(); }
+        if (retry_disc) { ndbg("ANCS retrying discovery"); start_discovery(); }     // e.g. the user just switched "Show Notifications" on in iOS
         pump();
 #endif
 
@@ -623,13 +705,18 @@ static void worker(void *arg) {
         UNLOCK();
         if (!show) continue;
 
+        ndbg("BANNER uid=%u: screen_was_on=%d lowpwr=%d", (unsigned)n.uid, (int)is_screen_on, low_power_active());
 #if WAKE_SCREEN
         if (!is_screen_on) screen_set_on(true);    // also leaves low-power mode
         else ui_user_activity();
 #endif
+        ndbg("BANNER screen_now_on=%d lowpwr=%d lvgl_suspended=%d", (int)is_screen_on, low_power_active(), low_power_lvgl_suspended());
         if (bsp_display_lock(1000)) {
             notify_ui_banner(&n);
             bsp_display_unlock();
+            ndbg("BANNER shown uid=%u", (unsigned)n.uid);
+        } else {
+            ndbg("BANNER FAILED: LVGL display lock timeout (1 s) uid=%u", (unsigned)n.uid);
         }
     }
 }

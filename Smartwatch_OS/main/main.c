@@ -15,6 +15,7 @@
 #include "ui_app.h"
 #include "wifi_app.h"
 #include "display_mem.h"
+#include "notify_dbg.h"
 #include "verbose_log.h"
 #include "phone_link.h"
 #include "display_brightness.h"
@@ -107,6 +108,7 @@ void app_main(void) {
     // Mount the SD card while internal RAM is still free: the driver and FatFs keep their buffers from then on.
     // Without a card this only logs warnings; the apps try again when they are opened.
     sd_card_mount();
+    notify_dbg_init();   // notification debug log -> /sdcard/notify_log.txt
 
     // 6. Delay and start background Wi-Fi (prevents hardware race conditions)
     vTaskDelay(pdMS_TO_TICKS(1000));

@@ -1,5 +1,6 @@
 // File: Smartwatch_OS/main/low_power.c
 #include "low_power.h"
+#include "notify_dbg.h"
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_pm.h"
@@ -104,6 +105,7 @@ void low_power_enter(void)
     };
     esp_err_t e = esp_pm_configure(&pm);
     wifi_app_set_deep_sleep(true);   // Wi-Fi radio sleeps longer between beacons
+    ndbg("LOWPOWER enter: 80/40 MHz + auto light sleep, esp_pm_configure=%d", (int)e);
     if (e == ESP_OK) ESP_LOGI(TAG, "low-power mode ON (80/40 MHz, auto light sleep, LVGL task %s)",
                               s_lvgl_frozen ? "suspended" : "still running");
     else ESP_LOGW(TAG, "esp_pm_configure: %s (enable CONFIG_PM_ENABLE + CONFIG_FREERTOS_USE_TICKLESS_IDLE)",
@@ -130,4 +132,5 @@ void low_power_exit(void)
     lvgl_task_thaw();
     s_active = false;
     ESP_LOGI(TAG, "low-power mode OFF");
+    ndbg("LOWPOWER exit");
 }

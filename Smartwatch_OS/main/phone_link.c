@@ -13,6 +13,7 @@
 #include "volume.h"
 #include "alarms.h"
 #include "low_power.h"
+#include "notify_dbg.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1025,6 +1026,7 @@ static void advertise(void) {
     }
     rc = ble_gap_adv_start(s_addr_type, NULL, dur, &p, gap_cb, NULL);
     if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "adv start rc=%d", rc);
+    ndbg("BLE advertise %s rc=%d (eco=%d)", (eco && s_adv_slow) ? "SLOW 1.0-1.3 s" : "fast 100-200 ms", rc, eco);
 }
 
 // Battery saver, connection interval. FAST: 30-45 ms (commands, file transfer, ANCS discovery). ECO: 200-230 ms with slave latency 1, only while Power saving is ON
@@ -1042,6 +1044,7 @@ static void conn_apply(bool fast) {
     if (fast) { up.itvl_min = 24;  up.itvl_max = 36;  up.latency = 0; up.supervision_timeout = 400; }
     else      { up.itvl_min = 160; up.itvl_max = 184; up.latency = 1; up.supervision_timeout = 600; }
     int rc = ble_gap_update_params(s_phone_conn, &up);
+    ndbg("BLE conn params request: %s itvl=%u-%u lat=%u timeout=%u rc=%d", fast ? "FAST" : "ECO/slow", up.itvl_min, up.itvl_max, up.latency, up.supervision_timeout, rc);
     if (rc == 0) { s_conn_mode = want; ESP_LOGI(TAG, "BLE connection: %s interval requested", fast ? "fast" : "slow (battery saver)"); }
     else ESP_LOGW(TAG, "connection update rc=%d", rc);
 }
@@ -1208,14 +1211,15 @@ static void on_sync(void) {
     s_adv_slow = false;
     advertise();
     ESP_LOGI(TAG, "BLE advertising as EspWatch");
+    ndbg("BLE host synced, advertising as EspWatch");
 }
-static void on_reset(int reason) { s_synced = false; s_phone_conn = BLE_HS_CONN_HANDLE_NONE; s_conn_mode = 0; ESP_LOGW(TAG, "host reset %d", reason); }
+static void on_reset(int reason) { s_synced = false; s_phone_conn = BLE_HS_CONN_HANDLE_NONE; s_conn_mode = 0; ESP_LOGW(TAG, "host reset %d", reason); ndbg("BLE HOST RESET reason=%d", reason); }
 static void host_task(void *p) { (void)p; nimble_port_run(); nimble_port_freertos_deinit(); }
 
 static bool ble_start(void) {
     if (s_ble_running) return true;
     s_ble_stopping = false;
-    if (nimble_port_init() != ESP_OK) { ESP_LOGE(TAG, "nimble init failed"); return false; }
+    if (nimble_port_init() != ESP_OK) { ESP_LOGE(TAG, "nimble init failed"); ndbg("BLE nimble_port_init FAILED (out of memory?)"); return false; }
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
@@ -1237,6 +1241,7 @@ static bool ble_start(void) {
     nimble_port_freertos_init(host_task);
     s_ble_running = true;
     ESP_LOGI(TAG, "Bluetooth ON");
+    ndbg("BLE Bluetooth ON (NimBLE started)");
     return true;
 }
 
@@ -1259,6 +1264,7 @@ static void ble_stop(void) {
     nimble_port_deinit();
     s_ble_running = false;
     ESP_LOGI(TAG, "Bluetooth OFF");
+    ndbg("BLE Bluetooth OFF");
 }
 
 bool phone_link_ble_up(void) { return s_synced; }

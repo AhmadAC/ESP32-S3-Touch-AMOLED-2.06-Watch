@@ -8,32 +8,35 @@
 #include "servo_icon.h"   // SG90 servo artwork (tools/servo_icon.svg)
 #include <stddef.h>
 
-#define ICON_SIZE    130
-#define ICON_RADIUS  36
-#define COL_LEFT     50      // 50 + 130 + 50 + 130 + 50 = 410 px panel width
-#define COL_RIGHT    230
-#define ROW_TOP      110
-#define ROW_BOTTOM   310
-#define LABEL_GAP    10
-#define ROW_3        510
-#define ROW_4        710
-#define ROW_5        910
-#define ROW_6        1110
-#define ROW_7        1310
+// 3 x 3 grid per page (9 apps), icons are drawn for a 130 px tile and scaled down to ICON_SIZE.
+#define ICON_SIZE    100
+#define ICON_DESIGN  130     // size the glyph code below was written for
+#define ICON_RADIUS  28
+#define GRID_COLS    3
+#define GRID_ROWS    3
+#define MARGIN_X     27      // 27 + 3 * 100 + 2 * 28 + 27 = 410 px panel width
+#define GAP_X        28
+#define GRID_TOP     66      // leaves room for the battery / Wi-Fi status line at the top
+#define ROW_PITCH    140     // icon 100 + label gap + label, 3 rows end at 66 + 2 * 140 + 130 = 476 < 502
+#define LABEL_GAP    6
 #define PANEL_W      410
 #define PANEL_H      502
+
+// Scales a design coordinate (130 px tile) to the real tile size, rounding away from zero.
+static int sc(int v) { return (v * ICON_SIZE + (v >= 0 ? ICON_DESIGN / 2 : -ICON_DESIGN / 2)) / ICON_DESIGN; }
+static int scp(int v) { int r = sc(v); return (v > 0 && r < 1) ? 1 : r; }          // sizes never collapse to 0
 
 // Filled rounded rectangle / circle (use LV_RADIUS_CIRCLE for a disc).
 static lv_obj_t * shape(lv_obj_t * parent, int w, int h, int radius, lv_color_t color,
                         int dx, int dy) {
     lv_obj_t * o = lv_obj_create(parent);
     lv_obj_remove_style_all(o);
-    lv_obj_set_size(o, w, h);
-    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_size(o, scp(w), scp(h));
+    lv_obj_set_style_radius(o, radius == LV_RADIUS_CIRCLE ? LV_RADIUS_CIRCLE : sc(radius), 0);
     lv_obj_set_style_bg_color(o, color, 0);
     lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(o, LV_ALIGN_CENTER, dx, dy);
+    lv_obj_align(o, LV_ALIGN_CENTER, sc(dx), sc(dy));
     return o;
 }
 
@@ -42,16 +45,16 @@ static lv_obj_t * ring(lv_obj_t * parent, int d, int thickness, lv_color_t line,
                        lv_color_t fill, lv_opa_t fill_opa, int dx, int dy) {
     lv_obj_t * o = lv_obj_create(parent);
     lv_obj_remove_style_all(o);
-    lv_obj_set_size(o, d, d);
+    lv_obj_set_size(o, scp(d), scp(d));
     lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(o, fill, 0);
     lv_obj_set_style_bg_opa(o, fill_opa, 0);
-    lv_obj_set_style_border_width(o, thickness, 0);
+    lv_obj_set_style_border_width(o, scp(thickness) < 2 ? 2 : scp(thickness), 0);
     lv_obj_set_style_border_color(o, line, 0);
     lv_obj_set_style_border_opa(o, LV_OPA_COVER, 0);
     lv_obj_set_style_border_side(o, LV_BORDER_SIDE_FULL, 0);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(o, LV_ALIGN_CENTER, dx, dy);
+    lv_obj_align(o, LV_ALIGN_CENTER, sc(dx), sc(dy));
     return o;
 }
 
@@ -126,6 +129,7 @@ static void glyph_servo(lv_obj_t * t, lv_color_t tile_col) {
     lv_obj_t * img = lv_image_create(t);
     lv_image_set_src(img, &servo_icon);
     lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);   // taps go to the tile
+    lv_image_set_scale(img, 256 * ICON_SIZE / ICON_DESIGN);   // artwork is sized for the 130 px tile
     lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
 }
 
@@ -171,6 +175,7 @@ static void glyph_dog(lv_obj_t * t, lv_color_t tile_col) {
     lv_obj_t * img = lv_image_create(t);
     lv_image_set_src(img, &dog_icon);
     lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);   // taps go to the tile
+    lv_image_set_scale(img, 256 * ICON_SIZE / ICON_DESIGN);
     lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
 }
 
@@ -192,12 +197,12 @@ static void make_app(lv_obj_t * parent, int x, int y, lv_color_t col, const char
     if (cb) lv_obj_add_event_cb(t, cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t * lbl = lv_label_create(parent);
-    lv_obj_set_width(lbl, ICON_SIZE);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_width(lbl, ICON_SIZE + GAP_X);                // a little wider than the tile so "Stopwatch" fits
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(lbl, name);
-    lv_obj_set_pos(lbl, x, y + ICON_SIZE + LABEL_GAP);
+    lv_obj_set_pos(lbl, x - GAP_X / 2, y + ICON_SIZE + LABEL_GAP);
 }
 
 void launcher_icons_create(lv_obj_t * parent,
@@ -218,24 +223,44 @@ void launcher_icons_create(lv_obj_t * parent,
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    make_app(page, COL_LEFT,  ROW_TOP,    lv_color_hex(0x1E88FF), "Clock",    glyph_clock,    on_clock);
-    make_app(page, COL_RIGHT, ROW_TOP,    lv_color_hex(0xE53935), "Camera",   glyph_camera,   on_camera);
-    make_app(page, COL_LEFT,  ROW_BOTTOM, lv_color_hex(0x6D7B8D), "Settings", glyph_settings, on_settings);
-    make_app(page, COL_RIGHT, ROW_BOTTOM, lv_color_hex(0xF59E0B), "Files",    glyph_files,    on_files);
-    make_app(page, COL_LEFT,  ROW_3,      lv_color_hex(0x8E24AA), "Recorder", glyph_recorder, on_recorder);
-    make_app(page, COL_RIGHT, ROW_3,      lv_color_hex(0x00897B), "Hand",     glyph_hand,     on_hand);
-    make_app(page, COL_LEFT,  ROW_4,      lv_color_hex(0x3949AB), "Car",      glyph_car,      on_car);
-    make_app(page, COL_RIGHT, ROW_4,      lv_color_hex(0x1E293B), "Servo",    glyph_servo,    on_servo);
-    make_app(page, COL_LEFT,  ROW_5,      lv_color_hex(0xFB8C00), "Notify",   glyph_notify,   apps_open_notify);
-    make_app(page, COL_RIGHT, ROW_5,      lv_color_hex(0x1E293B), "Dog",      glyph_dog,      apps_open_dog);
+    typedef struct { uint32_t col; const char * name; void (*glyph)(lv_obj_t *, lv_color_t); launcher_cb_t cb; } app_def_t;
+    const app_def_t apps[] = {
+        { 0x1E88FF, "Clock",     glyph_clock,     on_clock },
+        { 0xE53935, "Camera",    glyph_camera,    on_camera },
+        { 0x6D7B8D, "Settings",  glyph_settings,  on_settings },
+        { 0xF59E0B, "Files",     glyph_files,     on_files },
+        { 0x8E24AA, "Recorder",  glyph_recorder,  on_recorder },
+        { 0x00897B, "Hand",      glyph_hand,      on_hand },
+        { 0x3949AB, "Car",       glyph_car,       on_car },
+        { 0x1E293B, "Servo",     glyph_servo,     on_servo },
+        { 0xFB8C00, "Notify",    glyph_notify,    apps_open_notify },
+        { 0x1E293B, "Dog",       glyph_dog,       apps_open_dog },
+        { 0x26A69A, "Stopwatch", glyph_stopwatch, apps_open_stopwatch },
+        { 0xFFA000, "Alarm",     glyph_alarm,     apps_open_alarm },
+        { 0x43A047, "Battery",   glyph_battery,   apps_open_battery },
+    };
+    const int n = (int)(sizeof(apps) / sizeof(apps[0]));
+    const int per_page = GRID_COLS * GRID_ROWS;
+    const int pages = (n + per_page - 1) / per_page;
 
-    make_app(page, COL_LEFT,  ROW_6,      lv_color_hex(0x26A69A), "Stopwatch", glyph_stopwatch, apps_open_stopwatch);
-    make_app(page, COL_RIGHT, ROW_6,      lv_color_hex(0xFFA000), "Alarm",     glyph_alarm,     apps_open_alarm);
-    make_app(page, COL_LEFT,  ROW_7,      lv_color_hex(0x43A047), "Battery",   glyph_battery,   apps_open_battery);
-
-    lv_obj_t * pad = lv_obj_create(page);                   // empty spacer: room to scroll the last row clear
+    lv_obj_set_scroll_snap_y(page, LV_SCROLL_SNAP_START);    // a swipe moves exactly one page of 9 apps
+    for (int i = 0; i < n; i++) {
+        int pg = i / per_page, slot = i % per_page;
+        int x = MARGIN_X + (slot % GRID_COLS) * (ICON_SIZE + GAP_X);
+        int y = pg * PANEL_H + GRID_TOP + (slot / GRID_COLS) * ROW_PITCH;
+        make_app(page, x, y, lv_color_hex(apps[i].col), apps[i].name, apps[i].glyph, apps[i].cb);
+    }
+    for (int pg = 0; pg < pages; pg++) {                      // invisible snap anchors, one per page
+        lv_obj_t * a = lv_obj_create(page);
+        lv_obj_remove_style_all(a);
+        lv_obj_set_size(a, 1, 1);
+        lv_obj_set_pos(a, 0, pg * PANEL_H);
+        lv_obj_add_flag(a, LV_OBJ_FLAG_SNAPPABLE);
+        lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    }
+    lv_obj_t * pad = lv_obj_create(page);                   // makes the last page a full page tall
     lv_obj_remove_style_all(pad);
     lv_obj_set_size(pad, 1, 1);
-    lv_obj_set_pos(pad, 0, ROW_7 + ICON_SIZE + LABEL_GAP + 60);
+    lv_obj_set_pos(pad, 0, pages * PANEL_H - 1);
     lv_obj_remove_flag(pad, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }
