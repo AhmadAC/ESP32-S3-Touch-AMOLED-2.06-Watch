@@ -1019,7 +1019,13 @@ static void advertise(void) {
     int32_t dur = BLE_HS_FOREVER;
     bool eco = eco_active();
     if (eco && s_adv_slow) {
-        p.itvl_min = BLE_GAP_ADV_ITVL_MS(1022); p.itvl_max = BLE_GAP_ADV_ITVL_MS(1285);
+        // An iPhone that is already bonded (ANCS notifications) finds the watch again through this advertisement, and
+        // iOS scans for it only in short bursts while the screen is off: 1 s advertising makes that reconnect slow or
+        // unreliable, so with a bonded phone stay at ~0.4-0.55 s. Nothing bonded yet: the slowest recommended interval.
+        int bonds = 0;
+        ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &bonds);
+        if (bonds > 0) { p.itvl_min = BLE_GAP_ADV_ITVL_MS(417); p.itvl_max = BLE_GAP_ADV_ITVL_MS(546); }
+        else           { p.itvl_min = BLE_GAP_ADV_ITVL_MS(1022); p.itvl_max = BLE_GAP_ADV_ITVL_MS(1285); }
     } else {
         p.itvl_min = BLE_GAP_ADV_ITVL_MS(100); p.itvl_max = BLE_GAP_ADV_ITVL_MS(200);
         if (eco) dur = ADV_FAST_MS;                      // then BLE_GAP_EVENT_ADV_COMPLETE -> slow advertising
