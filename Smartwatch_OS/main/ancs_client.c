@@ -277,6 +277,8 @@ static bool s_svc_found;
 static int  s_sec_retry;
 static int  s_disc_retry;
 static uint32_t s_retry_at_ms;
+static uint32_t s_state_ms;                    // when the current ST_PAIRING / ST_DISCOVER state began (watchdog in worker())
+static int      s_sec_kicks;                   // security requests re-sent by the watchdog on this connection
 
 static void pump(void);
 static void start_discovery(void);
@@ -289,6 +291,7 @@ static void reset_link_locked(void) {
     s_ds_len = 0;
     s_ns_val = s_cp_val = s_ds_val = s_ns_cccd = s_ds_cccd = 0;
     s_sec_retry = s_disc_retry = 0;
+    s_sec_kicks = 0;
 }
 
 static bool is_auth_err(int st) {      // ATT errors arrive as 0x100 + code: 0x05 authentication, 0x08 authorisation, 0x0F encryption
@@ -538,7 +541,9 @@ static void start_discovery(void) {
     LOCK();
     uint16_t conn = s_conn;
     if (conn == BLE_HS_CONN_HANDLE_NONE) { UNLOCK(); return; }
+    if (s_state == ST_DISCOVER && (uint32_t)(now_ms() - s_state_ms) < 2000) { UNLOCK(); return; }   // already started (ENC_CHANGE and the watchdog can race)
     s_state = ST_DISCOVER;
+    s_state_ms = now_ms();
     ndbg("ANCS discovery START conn=%u", conn);
     s_svc_found = false;
     s_ns_cccd = s_ds_cccd = 0;
@@ -619,6 +624,7 @@ void ancs_on_gap_event(struct ble_gap_event *ev) {
         reset_link_locked();
         s_conn = ev->connect.conn_handle;
         s_state = ST_PAIRING;
+        s_state_ms = now_ms();
         UNLOCK();
         {   // iOS only lets a bonded device read notifications: make sure pairing happens (no-op if already encrypted)
             struct ble_gap_conn_desc d;
@@ -690,6 +696,33 @@ static void worker(void *arg) {
         if (s_state == ST_DENIED && s_conn != BLE_HS_CONN_HANDLE_NONE &&
             (int32_t)(now_ms() - s_retry_at_ms) > 0) { if (s_disc_retry < 6) s_disc_retry++; retry_disc = true; }
         UNLOCK();
+        // Watchdog for the connect -> encrypt -> discover sequence. Without it a single missed event leaves ANCS stuck on
+        // "Pairing" until the phone disconnects (no notifications, nothing in the log):
+        //  * link already encrypted but discovery never started (ENC_CHANGE missed)  -> start discovery now
+        //  * not encrypted 8 s after connecting                                        -> ask for security again (3 times)
+        //  * discovery silent for 15 s                                                  -> give up and let the normal retry run
+        bool wd_disc = false, wd_sec = false, wd_stuck = false;
+        uint16_t wd_conn = BLE_HS_CONN_HANDLE_NONE;
+        LOCK();
+        wd_conn = s_conn;
+        if (s_state == ST_PAIRING && wd_conn != BLE_HS_CONN_HANDLE_NONE) wd_sec = true;
+        else if (s_state == ST_DISCOVER && (uint32_t)(now_ms() - s_state_ms) > 15000) wd_stuck = true;
+        UNLOCK();
+        if (wd_sec) {
+            struct ble_gap_conn_desc d;
+            wd_sec = false;
+            if (ble_gap_conn_find(wd_conn, &d) == 0) {
+                if (d.sec_state.encrypted) wd_disc = true;
+                else {
+                    LOCK();
+                    if ((uint32_t)(now_ms() - s_state_ms) > 8000 && s_sec_kicks < 3) { s_sec_kicks++; s_state_ms = now_ms(); wd_sec = true; }
+                    UNLOCK();
+                }
+            }
+        }
+        if (wd_disc) { ndbg("ANCS watchdog: link is encrypted but discovery never started -> starting it"); start_discovery(); }
+        if (wd_sec)  { ndbg("ANCS watchdog: still not encrypted -> asking for security again"); ble_gap_security_initiate(wd_conn); }
+        if (wd_stuck) denied("discovery timed out");
         if (timed_out) { ndbg("ANCS request TIMED OUT after %d ms (iPhone did not answer)", REQ_TIMEOUT_MS); ESP_LOGW(TAG, "request timed out"); if (was_app) app_lookup_failed(); }
         if (retry_disc) { ndbg("ANCS retrying discovery"); start_discovery(); }     // e.g. the user just switched "Show Notifications" on in iOS
         pump();
