@@ -22,12 +22,14 @@
 #define PANEL_W      410
 #define PANEL_H      502
 
-// Page switching (own code instead of LVGL's scroll snap, which jumped without an animation and let the list
-// scroll past the last page into black): the page follows the finger, and on release it glides to the nearest page.
+// Page switching: NOT LVGL scrolling (its snap jumped without an animation, and with the snap removed the list could
+// be scrolled on and on). The grid sits in a plain, non-scrollable container that this file moves itself: it follows
+// the finger (hard-clamped to the first / last page) and on release glides to the nearest page.
 #define PAGE_ANIM_MS   320    // length of the glide to the next / previous page
 #define SWIPE_MIN_PX   110    // a slow drag must go this far to change the page ...
 #define FLICK_MIN_PX   28     // ... a quick flick only this far
 #define FLICK_MAX_MS   350    // "quick" = the drag lasted at most this long
+#define DRAG_START_PX  12     // finger travel before a touch counts as a vertical drag
 
 // Scales a design coordinate (130 px tile) to the real tile size, rounding away from zero.
 static int sc(int v) { return (v * ICON_SIZE + (v >= 0 ? ICON_DESIGN / 2 : -ICON_DESIGN / 2)) / ICON_DESIGN; }
@@ -186,6 +188,98 @@ static void glyph_dog(lv_obj_t * t, lv_color_t tile_col) {
     lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
 }
 
+// ---- page paging -----------------------------------------------------------
+
+static lv_obj_t * s_content = NULL;   // the whole grid (all pages stacked), moved up / down by this file
+static int s_pages = 1;               // 13 apps -> 2 pages
+static int32_t s_base_y = 0;          // content y when the finger went down
+static lv_point_t s_press;
+static uint32_t s_press_tick = 0;
+static bool s_drag = false;           // a vertical drag is in progress
+static bool s_dragged = false;        // the current touch was a drag: its release must not open an app
+static bool s_horiz = false;          // the touch turned out to be a horizontal swipe (the tileview's business)
+
+static int32_t abs32(int32_t v) { return v < 0 ? -v : v; }
+
+static void content_anim_exec(void * obj, int32_t v) {
+    lv_obj_set_y((lv_obj_t *)obj, v);
+}
+
+// Glides the grid to page `idx` (clamped to the existing pages).
+static void content_go(int idx) {
+    if (!s_content) return;
+    if (idx < 0) idx = 0;
+    if (idx > s_pages - 1) idx = s_pages - 1;
+    lv_anim_delete(s_content, content_anim_exec);
+    int32_t from = lv_obj_get_y(s_content);
+    int32_t to = -idx * PANEL_H;
+    if (from == to) return;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_content);
+    lv_anim_set_exec_cb(&a, content_anim_exec);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, PAGE_ANIM_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+static int nearest_page(int32_t y) {
+    int p = (int)((-y + PANEL_H / 2) / PANEL_H);
+    return p < 0 ? 0 : (p > s_pages - 1 ? s_pages - 1 : p);
+}
+
+// Touch handling for the grid: registered on every app tile and on the grid background.
+static void drag_cb(lv_event_t * e) {
+    if (!s_content) return;
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t * indev = lv_indev_active();
+    if (code == LV_EVENT_PRESSED) {
+        lv_anim_delete(s_content, content_anim_exec);            // a new touch stops a running glide
+        s_base_y = lv_obj_get_y(s_content);
+        if (indev) lv_indev_get_point(indev, &s_press);
+        s_press_tick = lv_tick_get();
+        s_drag = false; s_dragged = false; s_horiz = false;
+    } else if (code == LV_EVENT_PRESSING) {
+        if (s_horiz || !indev) return;
+        lv_point_t p;
+        lv_indev_get_point(indev, &p);
+        int32_t dx = p.x - s_press.x, dy = p.y - s_press.y;
+        if (!s_drag) {
+            if (abs32(dx) >= DRAG_START_PX && abs32(dx) > abs32(dy)) { s_horiz = true; return; }
+            if (abs32(dy) < DRAG_START_PX) return;
+            s_drag = true;
+            s_dragged = true;
+        }
+        int32_t y = s_base_y + dy;
+        int32_t min_y = -(s_pages - 1) * PANEL_H;
+        if (y > 0) y = 0;                                         // hard stop: nothing before the first page ...
+        if (y < min_y) y = min_y;                                 // ... and nothing after the last one
+        lv_obj_set_y(s_content, y);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (!s_drag) {
+            int32_t y = lv_obj_get_y(s_content);
+            if (y % PANEL_H != 0) content_go(nearest_page(y));    // a tap interrupted a glide: finish it
+            return;
+        }
+        s_drag = false;
+        int start_page = nearest_page(s_base_y);
+        int32_t moved = s_base_y - lv_obj_get_y(s_content);       // > 0: the grid went up (next page)
+        uint32_t dt = lv_tick_elaps(s_press_tick);
+        int target = start_page;
+        if (moved >= SWIPE_MIN_PX || (moved >= FLICK_MIN_PX && dt <= FLICK_MAX_MS))         target++;
+        else if (moved <= -SWIPE_MIN_PX || (moved <= -FLICK_MIN_PX && dt <= FLICK_MAX_MS))  target--;
+        content_go(target);
+    }
+}
+
+// App taps go through here so that the end of a drag never opens an app.
+static void click_wrap_cb(lv_event_t * e) {
+    if (s_dragged) return;
+    launcher_cb_t cb = (launcher_cb_t)lv_event_get_user_data(e);
+    if (cb) cb(e);
+}
+
 // ---- tile + label -----------------------------------------------------------
 
 static void make_app(lv_obj_t * parent, int x, int y, lv_color_t col, const char * name,
@@ -201,7 +295,8 @@ static void make_app(lv_obj_t * parent, int x, int y, lv_color_t col, const char
     lv_obj_add_flag(t, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(t, LV_OBJ_FLAG_SCROLLABLE);   // lets swipes pass through to the tileview
     glyph(t, col);
-    if (cb) lv_obj_add_event_cb(t, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(t, drag_cb, LV_EVENT_ALL, NULL);
+    if (cb) lv_obj_add_event_cb(t, click_wrap_cb, LV_EVENT_CLICKED, (void *)cb);
 
     lv_obj_t * lbl = lv_label_create(parent);
     lv_obj_set_width(lbl, ICON_SIZE + GAP_X);                // a little wider than the tile so "Stopwatch" fits
@@ -210,51 +305,6 @@ static void make_app(lv_obj_t * parent, int x, int y, lv_color_t col, const char
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(lbl, name);
     lv_obj_set_pos(lbl, x - GAP_X / 2, y + ICON_SIZE + LABEL_GAP);
-}
-
-// ---- page paging -----------------------------------------------------------
-
-static int s_pages = 1;          // number of pages (rounded up from the app count: 13 apps -> 2 pages)
-static int s_start_page = 0;     // page the current drag started on
-static uint32_t s_start_tick = 0;
-
-static void page_anim_exec(void * obj, int32_t v) {
-    lv_obj_scroll_to_y((lv_obj_t *)obj, v, LV_ANIM_OFF);
-}
-
-// Glides the grid to page `idx` (clamped to the existing pages).
-static void page_go(lv_obj_t * page, int idx) {
-    if (idx < 0) idx = 0;
-    if (idx > s_pages - 1) idx = s_pages - 1;
-    lv_anim_delete(page, page_anim_exec);
-    int32_t from = lv_obj_get_scroll_y(page);
-    int32_t to = idx * PANEL_H;
-    if (from == to) return;
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, page);
-    lv_anim_set_exec_cb(&a, page_anim_exec);
-    lv_anim_set_values(&a, from, to);
-    lv_anim_set_duration(&a, PAGE_ANIM_MS);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_start(&a);
-}
-
-static void page_event_cb(lv_event_t * e) {
-    lv_obj_t * page = lv_event_get_target_obj(e);
-    lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_SCROLL_BEGIN) {
-        lv_anim_delete(page, page_anim_exec);                       // a new touch takes over from a running glide
-        s_start_page = (lv_obj_get_scroll_y(page) + PANEL_H / 2) / PANEL_H;
-        s_start_tick = lv_tick_get();
-    } else if (code == LV_EVENT_SCROLL_END) {
-        int32_t dy = lv_obj_get_scroll_y(page) - s_start_page * PANEL_H;   // > 0: finger moved up, content went up
-        uint32_t dt = lv_tick_elaps(s_start_tick);
-        int target = s_start_page;
-        if (dy >= SWIPE_MIN_PX || (dy >= FLICK_MIN_PX && dt <= FLICK_MAX_MS))        target++;
-        else if (dy <= -SWIPE_MIN_PX || (dy <= -FLICK_MIN_PX && dt <= FLICK_MAX_MS)) target--;
-        page_go(page, target);
-    }
 }
 
 void launcher_icons_create(lv_obj_t * parent,
@@ -266,19 +316,6 @@ void launcher_icons_create(lv_obj_t * parent,
                            launcher_cb_t on_hand,
                            launcher_cb_t on_car,
                            launcher_cb_t on_servo) {
-    // Scrolling page: vertical swipes move the grid, horizontal swipes still reach the tileview.
-    lv_obj_t * page = lv_obj_create(parent);
-    lv_obj_remove_style_all(page);
-    lv_obj_set_size(page, PANEL_W, PANEL_H);
-    lv_obj_set_pos(page, 0, 0);
-    lv_obj_set_scroll_dir(page, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLL_ELASTIC);     // no rubber-band: the list cannot be pulled past the first / last page
-    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLL_MOMENTUM);    // no free fling: the release always settles on exactly one page
-    lv_obj_add_event_cb(page, page_event_cb, LV_EVENT_SCROLL_BEGIN, NULL);
-    lv_obj_add_event_cb(page, page_event_cb, LV_EVENT_SCROLL_END, NULL);
-
     typedef struct { uint32_t col; const char * name; void (*glyph)(lv_obj_t *, lv_color_t); launcher_cb_t cb; } app_def_t;
     const app_def_t apps[] = {
         { 0x1E88FF, "Clock",     glyph_clock,     on_clock },
@@ -300,15 +337,27 @@ void launcher_icons_create(lv_obj_t * parent,
     const int pages = (n + per_page - 1) / per_page;
     s_pages = pages;
 
+    // Viewport: exactly one screen, never scrolls by itself (horizontal swipes go straight to the tileview).
+    lv_obj_t * page = lv_obj_create(parent);
+    lv_obj_remove_style_all(page);
+    lv_obj_set_size(page, PANEL_W, PANEL_H);
+    lv_obj_set_pos(page, 0, 0);
+    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Content: all pages stacked; this is what moves.
+    s_content = lv_obj_create(page);
+    lv_obj_remove_style_all(s_content);
+    lv_obj_set_size(s_content, PANEL_W, pages * PANEL_H);
+    lv_obj_set_pos(s_content, 0, 0);
+    lv_obj_remove_flag(s_content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_content, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_content, drag_cb, LV_EVENT_ALL, NULL);
+    s_drag = s_dragged = s_horiz = false;
+
     for (int i = 0; i < n; i++) {
         int pg = i / per_page, slot = i % per_page;
         int x = MARGIN_X + (slot % GRID_COLS) * (ICON_SIZE + GAP_X);
         int y = pg * PANEL_H + GRID_TOP + (slot / GRID_COLS) * ROW_PITCH;
-        make_app(page, x, y, lv_color_hex(apps[i].col), apps[i].name, apps[i].glyph, apps[i].cb);
+        make_app(s_content, x, y, lv_color_hex(apps[i].col), apps[i].name, apps[i].glyph, apps[i].cb);
     }
-    lv_obj_t * pad = lv_obj_create(page);                   // makes the content exactly `pages` full screens tall (nothing below the last page)
-    lv_obj_remove_style_all(pad);
-    lv_obj_set_size(pad, 1, 1);
-    lv_obj_set_pos(pad, 0, pages * PANEL_H - 1);
-    lv_obj_remove_flag(pad, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }
