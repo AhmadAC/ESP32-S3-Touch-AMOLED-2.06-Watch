@@ -69,9 +69,6 @@ static lv_obj_t * label_clock_hours;
 static lv_obj_t * label_clock_minutes;
 static lv_obj_t * batt_cont;       // top-right battery widget container
 static lv_obj_t * lbl_battery;     // "100%" text (top-right, on lv_layer_top)
-static lv_obj_t * batt_body;       // battery outline
-static lv_obj_t * batt_fill;       // battery level bar
-static lv_obj_t * batt_tip;        // battery "nub"
 static lv_obj_t * lbl_wifi;
 static lv_obj_t * btn_wifi_toggle;
 static lv_obj_t * lbl_wifi_toggle;
@@ -1277,10 +1274,7 @@ static void btn_ap_mode_cb(lv_event_t * e) {
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 15);
 }
 
-#define BATT_BODY_W    28
-#define BATT_BODY_H    14
-#define BATT_BORDER    2
-#define BATT_FILL_MAXW (BATT_BODY_W - 2 * BATT_BORDER)
+#define BATT_BODY_W    28   // only used to keep the number where it always was (the battery icon itself is gone)
 
 static void create_battery_indicator(void) {
     batt_cont = lv_obj_create(lv_layer_top());
@@ -1288,33 +1282,6 @@ static void create_battery_indicator(void) {
     lv_obj_set_size(batt_cont, 110, 26);
     lv_obj_remove_flag(batt_cont, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_align(batt_cont, LV_ALIGN_TOP_RIGHT, -46, 16);
-
-    batt_tip = lv_obj_create(batt_cont);
-    lv_obj_remove_style_all(batt_tip);
-    lv_obj_set_size(batt_tip, 3, 6);
-    lv_obj_set_style_bg_opa(batt_tip, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(batt_tip, lv_color_white(), 0);
-    lv_obj_remove_flag(batt_tip, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(batt_tip, LV_ALIGN_RIGHT_MID, 0, 0);
-
-    batt_body = lv_obj_create(batt_cont);
-    lv_obj_remove_style_all(batt_body);
-    lv_obj_set_size(batt_body, BATT_BODY_W, BATT_BODY_H);
-    lv_obj_set_style_bg_opa(batt_body, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(batt_body, BATT_BORDER, 0);
-    lv_obj_set_style_border_color(batt_body, lv_color_white(), 0);
-    lv_obj_set_style_radius(batt_body, 3, 0);
-    lv_obj_remove_flag(batt_body, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(batt_body, LV_ALIGN_RIGHT_MID, -3, 0);
-
-    batt_fill = lv_obj_create(batt_body);
-    lv_obj_remove_style_all(batt_fill);
-    lv_obj_set_size(batt_fill, 2, BATT_BODY_H - 2 * BATT_BORDER);
-    lv_obj_set_style_bg_opa(batt_fill, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(batt_fill, lv_color_white(), 0);
-    lv_obj_set_style_radius(batt_fill, 1, 0);
-    lv_obj_remove_flag(batt_fill, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(batt_fill, LV_ALIGN_LEFT_MID, 0, 0);
 
     lbl_battery = lv_label_create(batt_cont);
     // black rounded plate behind the number and "%" so it stays readable on any background
@@ -1355,15 +1322,6 @@ static void update_battery_indicator(const battery_status_t * st) {
     else                          snprintf(b, sizeof(b), "--%%");
     lv_label_set_text(lbl_battery, b);
     lv_obj_set_style_text_color(lbl_battery, col, 0);
-
-    int fill_w = (pct <= 0) ? 0 : (BATT_FILL_MAXW * pct) / 100;
-    if (pct > 0 && fill_w < 2) fill_w = 2;
-    lv_obj_set_width(batt_fill, fill_w > 0 ? fill_w : 1);
-    if (fill_w == 0) lv_obj_add_flag(batt_fill, LV_OBJ_FLAG_HIDDEN);
-    else             lv_obj_remove_flag(batt_fill, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_bg_color(batt_fill, col, 0);
-    lv_obj_set_style_border_color(batt_body, col, 0);
-    lv_obj_set_style_bg_color(batt_tip, col, 0);
 }
 
 // Writes the current time into the clock digits (and rebuilds the digit outline when the text changed). LVGL lock held.

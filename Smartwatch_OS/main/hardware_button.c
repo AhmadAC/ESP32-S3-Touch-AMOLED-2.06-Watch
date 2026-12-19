@@ -246,6 +246,11 @@ static void button_task(void *pvParameters) {
                     if (usb_drive_active()) {
                         ESP_LOGI(TAG, "BOOT: click -> USB drive off");
                         usb_drive_request_toggle();
+                    } else if (ui_is_clock_face()) {
+                        // Watch face: BOOT only switches the display off. No USB drive mode, no volume, nothing else,
+                        // whether or not USB power is attached.
+                        ESP_LOGI(TAG, "BOOT: click on the clock face -> display off");
+                        screen_set_on(false);
                     } else if (image_viewer_is_open()) {
                         acc_add(&boot_pic_acc, now);
                     } else if (ui_is_camera_active()) {
@@ -257,16 +262,13 @@ static void button_task(void *pvParameters) {
                         ESP_LOGI(TAG, "BOOT: click -> Dog app: switch drive / gesture screen");
                         app_dog_boot_click();
 #if USB_DRIVE_BOOT_CLICK
-                    } else if (boot_clicks == 0 && axp2101_is_vbus_good() && ui_is_home_or_clock()) {
+                    } else if (boot_clicks == 0 && axp2101_is_vbus_good() && ui_is_launcher_home()) {
                         ESP_LOGI(TAG, "BOOT: click with USB power on the home screen -> USB drive on");
                         usb_drive_request_toggle();
 #endif
                     } else if (boot_clicks == 0 && !axp2101_is_vbus_good() && ui_is_launcher_home()) {
                         ESP_LOGI(TAG, "BOOT: click on the home screen -> clock face");
                         ui_remote_open("clock");
-                    } else if (boot_clicks == 0 && ui_is_clock_face()) {
-                        ESP_LOGI(TAG, "BOOT: click on the clock face -> display off");
-                        screen_set_on(false);
                     } else if (boot_clicks == 0) {
                         vol_before = volume_get();
                         if (volume_is_muted()) volume_set(vol_before);
@@ -398,8 +400,14 @@ static void button_task(void *pvParameters) {
                 screen_set_on(false);
                 break;
             case GEST_TRIPLE:
-                ESP_LOGI(TAG, "Power: triple click -> brightness screen");
-                ui_brightness_screen_show();
+                if (ui_is_clock_face()) {
+                    // Watch face: the power key only switches the display on / off (no brightness screen).
+                    ESP_LOGI(TAG, "Power: triple click on the clock face -> display off");
+                    screen_set_on(false);
+                } else {
+                    ESP_LOGI(TAG, "Power: triple click -> brightness screen");
+                    ui_brightness_screen_show();
+                }
                 break;
             default:
                 break;

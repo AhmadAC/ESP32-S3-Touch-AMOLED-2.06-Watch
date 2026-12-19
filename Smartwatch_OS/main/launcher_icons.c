@@ -8,7 +8,7 @@
 #include "servo_icon.h"   // SG90 servo artwork (tools/servo_icon.svg)
 #include <stddef.h>
 
-// 3 x 3 grid per page (9 apps), icons are drawn for a 130 px tile and scaled down to ICON_SIZE.
+// 3 x 3 grid per page (9 apps; 13 apps = 2 pages), icons are drawn for a 130 px tile and scaled down to ICON_SIZE.
 #define ICON_SIZE    100
 #define ICON_DESIGN  130     // size the glyph code below was written for
 #define ICON_RADIUS  28
@@ -21,6 +21,13 @@
 #define LABEL_GAP    6
 #define PANEL_W      410
 #define PANEL_H      502
+
+// Page switching (own code instead of LVGL's scroll snap, which jumped without an animation and let the list
+// scroll past the last page into black): the page follows the finger, and on release it glides to the nearest page.
+#define PAGE_ANIM_MS   320    // length of the glide to the next / previous page
+#define SWIPE_MIN_PX   110    // a slow drag must go this far to change the page ...
+#define FLICK_MIN_PX   28     // ... a quick flick only this far
+#define FLICK_MAX_MS   350    // "quick" = the drag lasted at most this long
 
 // Scales a design coordinate (130 px tile) to the real tile size, rounding away from zero.
 static int sc(int v) { return (v * ICON_SIZE + (v >= 0 ? ICON_DESIGN / 2 : -ICON_DESIGN / 2)) / ICON_DESIGN; }
@@ -205,6 +212,51 @@ static void make_app(lv_obj_t * parent, int x, int y, lv_color_t col, const char
     lv_obj_set_pos(lbl, x - GAP_X / 2, y + ICON_SIZE + LABEL_GAP);
 }
 
+// ---- page paging -----------------------------------------------------------
+
+static int s_pages = 1;          // number of pages (rounded up from the app count: 13 apps -> 2 pages)
+static int s_start_page = 0;     // page the current drag started on
+static uint32_t s_start_tick = 0;
+
+static void page_anim_exec(void * obj, int32_t v) {
+    lv_obj_scroll_to_y((lv_obj_t *)obj, v, LV_ANIM_OFF);
+}
+
+// Glides the grid to page `idx` (clamped to the existing pages).
+static void page_go(lv_obj_t * page, int idx) {
+    if (idx < 0) idx = 0;
+    if (idx > s_pages - 1) idx = s_pages - 1;
+    lv_anim_delete(page, page_anim_exec);
+    int32_t from = lv_obj_get_scroll_y(page);
+    int32_t to = idx * PANEL_H;
+    if (from == to) return;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, page);
+    lv_anim_set_exec_cb(&a, page_anim_exec);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, PAGE_ANIM_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+static void page_event_cb(lv_event_t * e) {
+    lv_obj_t * page = lv_event_get_target_obj(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_SCROLL_BEGIN) {
+        lv_anim_delete(page, page_anim_exec);                       // a new touch takes over from a running glide
+        s_start_page = (lv_obj_get_scroll_y(page) + PANEL_H / 2) / PANEL_H;
+        s_start_tick = lv_tick_get();
+    } else if (code == LV_EVENT_SCROLL_END) {
+        int32_t dy = lv_obj_get_scroll_y(page) - s_start_page * PANEL_H;   // > 0: finger moved up, content went up
+        uint32_t dt = lv_tick_elaps(s_start_tick);
+        int target = s_start_page;
+        if (dy >= SWIPE_MIN_PX || (dy >= FLICK_MIN_PX && dt <= FLICK_MAX_MS))        target++;
+        else if (dy <= -SWIPE_MIN_PX || (dy <= -FLICK_MIN_PX && dt <= FLICK_MAX_MS)) target--;
+        page_go(page, target);
+    }
+}
+
 void launcher_icons_create(lv_obj_t * parent,
                            launcher_cb_t on_clock,
                            launcher_cb_t on_camera,
@@ -214,7 +266,7 @@ void launcher_icons_create(lv_obj_t * parent,
                            launcher_cb_t on_hand,
                            launcher_cb_t on_car,
                            launcher_cb_t on_servo) {
-    // Scrolling page: vertical swipes scroll the grid, horizontal swipes still reach the tileview.
+    // Scrolling page: vertical swipes move the grid, horizontal swipes still reach the tileview.
     lv_obj_t * page = lv_obj_create(parent);
     lv_obj_remove_style_all(page);
     lv_obj_set_size(page, PANEL_W, PANEL_H);
@@ -222,6 +274,10 @@ void launcher_icons_create(lv_obj_t * parent,
     lv_obj_set_scroll_dir(page, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLL_ELASTIC);     // no rubber-band: the list cannot be pulled past the first / last page
+    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLL_MOMENTUM);    // no free fling: the release always settles on exactly one page
+    lv_obj_add_event_cb(page, page_event_cb, LV_EVENT_SCROLL_BEGIN, NULL);
+    lv_obj_add_event_cb(page, page_event_cb, LV_EVENT_SCROLL_END, NULL);
 
     typedef struct { uint32_t col; const char * name; void (*glyph)(lv_obj_t *, lv_color_t); launcher_cb_t cb; } app_def_t;
     const app_def_t apps[] = {
@@ -242,23 +298,15 @@ void launcher_icons_create(lv_obj_t * parent,
     const int n = (int)(sizeof(apps) / sizeof(apps[0]));
     const int per_page = GRID_COLS * GRID_ROWS;
     const int pages = (n + per_page - 1) / per_page;
+    s_pages = pages;
 
-    lv_obj_set_scroll_snap_y(page, LV_SCROLL_SNAP_START);    // a swipe moves exactly one page of 9 apps
     for (int i = 0; i < n; i++) {
         int pg = i / per_page, slot = i % per_page;
         int x = MARGIN_X + (slot % GRID_COLS) * (ICON_SIZE + GAP_X);
         int y = pg * PANEL_H + GRID_TOP + (slot / GRID_COLS) * ROW_PITCH;
         make_app(page, x, y, lv_color_hex(apps[i].col), apps[i].name, apps[i].glyph, apps[i].cb);
     }
-    for (int pg = 0; pg < pages; pg++) {                      // invisible snap anchors, one per page
-        lv_obj_t * a = lv_obj_create(page);
-        lv_obj_remove_style_all(a);
-        lv_obj_set_size(a, 1, 1);
-        lv_obj_set_pos(a, 0, pg * PANEL_H);
-        lv_obj_add_flag(a, LV_OBJ_FLAG_SNAPPABLE);
-        lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    }
-    lv_obj_t * pad = lv_obj_create(page);                   // makes the last page a full page tall
+    lv_obj_t * pad = lv_obj_create(page);                   // makes the content exactly `pages` full screens tall (nothing below the last page)
     lv_obj_remove_style_all(pad);
     lv_obj_set_size(pad, 1, 1);
     lv_obj_set_pos(pad, 0, pages * PANEL_H - 1);
