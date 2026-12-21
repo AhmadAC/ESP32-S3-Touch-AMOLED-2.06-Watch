@@ -7,13 +7,18 @@
 //     (robot.cfg `channel=` first, then 1, 6, 11, then the rest) until the arm answers. Once linked it follows the
 //     channel the arm reports. No STATUS for 2.5 s = link lost = it starts searching again by itself.
 //     hand_mac= in /sdcard/robot.cfg is optional (a base MAC, or +1 / +2 / +3 of it, is accepted).
-//   * Four pages (tab row at the top):
-//       ARM    S1 claw, S2 arm, S3 shoulder sliders (+/- buttons, hold for +-5) and claw Close / Mid / Open
-//       LIFT   S4 scissor lift 0..100 % (slider, +-1 / +-10 %) and Min / Mid / Max
-//       GYRO   the watch IMU (QMI8658) drives the joints: ROLL -> S2 arm, PITCH -> S3 shoulder, YAW -> S1 claw.
+//   * Five pages (tab row at the top). Joint names as built: S1 = WRIST, S2 = ARM (the shoulder lever), S3 = CLAW, S4 = scissor lift.
+//       ARM    S1 wrist, S2 arm, S3 claw sliders (+/- buttons, hold for +-5) and claw Close / Mid / Open (drive S3)
+//       LIFT   S4 scissor lift height 0..100 % (slider, +-1 / +-10 %) and Min / Mid / Max.
+//              The lift is wired the other way round: height 0 % (MIN) = the saved MAX angle, 100 % (MAX) = the saved MIN angle.
+//       GYRO   the watch IMU (QMI8658) drives the joints: ROLL -> S2 arm, PITCH -> S3 claw, YAW -> S1 wrist.
 //              GYRO on/off, ZERO, INVERT (flips every gyro axis, remembered), per-axis ON and INV, sensitivity.
 //       ACT    the arm's programmable actions 1..8: tap to run (RUN) or repeat (LOOP), SYNC, AUTO-IDLE toggle
-//   * HOME / IDLE / STOP are always visible. STOP also switches GYRO off and stops any running action.
+//       PRESET watch-side motion sequences (see PRESETS below), e.g. P&T = Pick & Throw. They are played by the tx task
+//              as timed ramps of s1/s2/s3 commands, so they work with the stock receiver firmware.
+//   * Only ONE page is kept in RAM at a time (the page you leave is freed before the next one is built): the internal
+//     RAM is too full to keep every page, and a page that could not be built used to make its tab do nothing.
+//   * HOME / IDLE / STOP are always visible. STOP also switches GYRO off and stops any running action / preset.
 //   * The watch never moves the arm just by connecting: sliders follow what the arm reports until you touch one.
 // Packets: see arm_packet_t in robot_link.h. Receiver: robot_receivers/hand_receiver/hand_receiver.ino.
 #include "apps_hub.h"
@@ -49,7 +54,7 @@ static const char *TAG = "APP_ARM";
 #define GYRO_MAX_READ_FAILS  8
 #define EDIT_HOLD_MS         800          // after the user touched something the arm's STATUS does not overwrite it
 
-enum { PG_ARM = 0, PG_LIFT, PG_GYRO, PG_ACT, PG_N };
+enum { PG_ARM = 0, PG_LIFT, PG_GYRO, PG_ACT, PG_PRE, PG_N };
 enum { R_S1 = 0, R_S2, R_S3, R_LIFT, R_O1, R_O2, R_O3, R_O4, R_CMIN, R_CMAX, R_SMIN, R_SMAX, R_GAIN, R_N };
 // Commands that may change many times a second are coalesced: only the newest text of each slot is sent.
 enum { SL_S1 = 0, SL_S2, SL_S3, SL_S4, SL_O1, SL_O2, SL_O3, SL_O4, SL_TEST, SL_N };
@@ -69,6 +74,19 @@ static volatile bool s_act_loop_mode = false;          // ACT page: tap = LOOP i
 static volatile bool s_got_status = false;
 static volatile uint32_t s_edit_ms[R_N];               // row last touched by the user
 static volatile uint32_t s_ang_ms[4];                  // joint last commanded by the user / gyro
+
+// ---- presets ----
+// Joint numbers as used by joint_set(): 0 = S1 wrist, 1 = S2 arm / shoulder, 2 = S3 claw.
+#define J_WRIST      0
+#define J_SHOULDER   1
+#define J_CLAW       2
+static volatile int  s_pre_req = 0;                    // UI -> tx task: start preset n (1-based), 0 = none
+static volatile bool s_pre_cancel = false;             // UI -> tx task: stop the running preset where it is
+static volatile int  s_pre_run = 0;                    // tx task -> UI: preset running (1-based), 0 = none
+static volatile int  s_pre_step = 0;                   // tx task -> UI: step being played (1-based)
+// Which end of the travel is which. If a preset moves the wrong way, flip it on the PRESET page (remembered).
+static volatile bool s_sh_down180 = true;              // shoulder DOWN = 180 deg (false: DOWN = 0 deg); BACK is the other end
+static volatile bool s_cl_open180 = true;              // claw OPEN = 180 deg (false: OPEN = 0 deg); CLOSED is the other end
 
 // ---- gyro ----
 static volatile bool s_gyro_on = false;
@@ -128,6 +146,7 @@ static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_inv_btn, *s_inv_lbl, *s_gyro_info;
 static lv_obj_t *s_ax_lbl[3], *s_ax_en_btn[3], *s_ax_en_lbl[3], *s_ax_inv_btn[3], *s_ax_inv_lbl[3];
 static lv_obj_t *s_act_btn[8], *s_act_btn_lbl[8], *s_mode_btn, *s_mode_lbl, *s_idle_btn, *s_idle_lbl;
 static lv_obj_t *s_lift_info;
+static lv_obj_t *s_pre_btn[4], *s_pre_info, *s_sh_btn, *s_sh_lbl, *s_cl_btn, *s_cl_lbl;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -141,6 +160,8 @@ static void prefs_load(void) {
     if (nvs_get_u8(h, "arm_axen", &v) == ESP_OK) s_ax_en = v & 7;
     if (nvs_get_u8(h, "arm_axinv", &v) == ESP_OK) s_ax_inv = v & 7;
     if (nvs_get_u8(h, "arm_gain", &v) == ESP_OK) s_gain20 = clampi(v, 10, 80);
+    if (nvs_get_u8(h, "arm_shdn", &v) == ESP_OK) s_sh_down180 = (v != 0);
+    if (nvs_get_u8(h, "arm_clop", &v) == ESP_OK) s_cl_open180 = (v != 0);
     nvs_close(h);
 }
 
@@ -151,6 +172,8 @@ static void prefs_save(void) {
     nvs_set_u8(h, "arm_axen", s_ax_en);
     nvs_set_u8(h, "arm_axinv", s_ax_inv);
     nvs_set_u8(h, "arm_gain", (uint8_t)s_gain20);
+    nvs_set_u8(h, "arm_shdn", s_sh_down180 ? 1 : 0);
+    nvs_set_u8(h, "arm_clop", s_cl_open180 ? 1 : 0);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -371,6 +394,95 @@ static void joint_set(int j, int v, bool user) {
     cmd_slot(SL_S1 + j, "s%d %d", j + 1, v);
 }
 
+// ---------------------------------------------------------------- presets (motion sequences)
+// A preset is a list of steps. A step moves up to two joints along a linear ramp (each track may start after a delay,
+// so "at 50 % of the swing" is just delay = ramp / 2) and then holds for hold_ms before the next step starts.
+// The tx task plays it by sending ordinary s1 / s2 / s3 commands every loop (about 25 per second per joint), so it needs
+// nothing from the receiver and one lost radio frame is repaired by the next one.
+// Targets are symbolic so the DOWN / OPEN direction can be flipped on the PRESET page without touching the sequences.
+enum { T_SH_DOWN = 0, T_SH_BACK, T_WRIST_MID, T_CLAW_OPEN, T_CLAW_CLOSED };
+
+typedef struct { uint8_t joint, target; uint16_t delay_ms, ramp_ms; } ptrack_t;
+typedef struct { uint8_t n; ptrack_t tr[2]; uint16_t hold_ms; } pstep_t;
+typedef struct { const char *label; const pstep_t *steps; int n; } preset_t;
+
+// ---- tuning for P&T (Pick & Throw), milliseconds ----
+#define PT_SHOULDER_MS   900      // shoulder down / back: slow and gentle
+#define PT_WRIST_MS      400
+#define PT_CLAW_MS       400
+#define PT_CLAW_HOLD_MS  1000     // claw stays open this long before it closes on the object
+#define PT_BACK_HOLD_MS  1000     // pause at the back end before the throw
+#define PT_THROW_MS      450      // the throw: shoulder sweeps from BACK to DOWN as fast as the ramp allows
+#define PT_RELEASE_MS    120      // claw opens completely in this time, starting halfway through the throw
+
+static const pstep_t PT_STEPS[] = {
+    { 1, { { J_SHOULDER, T_SH_DOWN,     0,                  PT_SHOULDER_MS } }, 150 },              // 1 shoulder all the way down
+    { 1, { { J_WRIST,    T_WRIST_MID,   0,                  PT_WRIST_MS    } }, 100 },              // 2 wrist 50 %
+    { 1, { { J_CLAW,     T_CLAW_OPEN,   0,                  PT_CLAW_MS     } }, PT_CLAW_HOLD_MS },  // 3 claw opens, 1 s later ...
+    { 1, { { J_CLAW,     T_CLAW_CLOSED, 0,                  PT_CLAW_MS     } }, 150 },              // 4 ... it closes
+    { 1, { { J_SHOULDER, T_SH_BACK,     0,                  PT_SHOULDER_MS } }, PT_BACK_HOLD_MS },  // 5 shoulder all the way back, 1 s later ...
+    { 2, { { J_SHOULDER, T_SH_DOWN,     0,                  PT_THROW_MS    },                       // 6 ... all the way the other way,
+           { J_CLAW,     T_CLAW_OPEN,   PT_THROW_MS / 2,    PT_RELEASE_MS  } }, 0 },                //   claw fully open at 50 % of the swing
+};
+
+static const preset_t PRESETS[] = {
+    { "P&T  Pick & Throw", PT_STEPS, (int)(sizeof(PT_STEPS) / sizeof(PT_STEPS[0])) },
+};
+#define PRESET_N ((int)(sizeof(PRESETS) / sizeof(PRESETS[0])))
+
+static int pre_target(int t) {
+    switch (t) {
+        case T_SH_DOWN:     return s_sh_down180 ? 180 : 0;
+        case T_SH_BACK:     return s_sh_down180 ? 0 : 180;
+        case T_WRIST_MID:   return 90;
+        case T_CLAW_OPEN:   return s_cl_open180 ? 180 : 0;
+        case T_CLAW_CLOSED: return s_cl_open180 ? 0 : 180;
+    }
+    return 90;
+}
+
+typedef struct { int preset, step, phase, from[2]; int64_t t0_us; } pre_ctx_t;   // preset 0 = nothing running
+
+static int pre_step_ms(const pstep_t *st) {            // length of the motion part of a step
+    int d = 0;
+    for (int k = 0; k < st->n; k++) { int e = st->tr[k].delay_ms + st->tr[k].ramp_ms; if (e > d) d = e; }
+    return d;
+}
+
+static void pre_begin_step(pre_ctx_t *c, int64_t now) {
+    const pstep_t *st = &PRESETS[c->preset - 1].steps[c->step];
+    for (int k = 0; k < st->n; k++) c->from[k] = s_ang[st->tr[k].joint];     // start from where the arm is: no jump
+    c->t0_us = now;
+    c->phase = 0;
+    s_pre_step = c->step + 1;
+}
+
+static void pre_end(pre_ctx_t *c) { c->preset = 0; s_pre_run = 0; s_pre_step = 0; }
+
+static void pre_tick(pre_ctx_t *c, int64_t now) {
+    const preset_t *p = &PRESETS[c->preset - 1];
+    const pstep_t *st = &p->steps[c->step];
+    int dur = pre_step_ms(st);
+    int t = (int)((now - c->t0_us) / 1000);
+    if (c->phase == 0) {                               // ramps
+        for (int k = 0; k < st->n; k++) {
+            const ptrack_t *tr = &st->tr[k];
+            if (t < tr->delay_ms) continue;
+            int tgt = pre_target(tr->target), v;
+            if (t >= tr->delay_ms + tr->ramp_ms || tr->ramp_ms == 0) v = tgt;
+            else v = c->from[k] + (int)lrintf((float)(tgt - c->from[k]) * (float)(t - tr->delay_ms) / (float)tr->ramp_ms);
+            if (v != s_ang[tr->joint]) joint_set(tr->joint, v, false);
+        }
+        if (t >= dur) c->phase = 1;
+    } else if (c->phase == 1) {                        // the radio is lossy: send every final value once more
+        for (int k = 0; k < st->n; k++) slot_resend(SL_S1 + st->tr[k].joint);
+        c->phase = 2;
+    } else if (t >= dur + st->hold_ms) {               // hold finished: next step
+        if (++c->step >= p->n) pre_end(c);
+        else pre_begin_step(c, now);
+    }
+}
+
 // ---------------------------------------------------------------- tx task
 static void arm_task(void *arg) {
     (void)arg;
@@ -385,6 +497,7 @@ static void arm_task(void *arg) {
     int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time(), last_poll = 0, last_probe = 0;
     bool linked = false;
     int hop_i = 0, rr = 0;
+    pre_ctx_t pre = { 0 };
     rx_item_t it;
     char cmd[56];
 
@@ -422,6 +535,7 @@ static void arm_task(void *arg) {
             ESP_LOGW(TAG, "link lost, searching again");
             linked = false;
             s_gyro_on = false;
+            pre_end(&pre);                               // a preset never keeps running without a link
             s_bcast = false;
             robot_link_set_peer(NULL);
             hop_i = 0;
@@ -508,6 +622,21 @@ static void arm_task(void *arg) {
             }
         }
 
+        // 3b) presets: start / cancel / play
+        if (s_pre_cancel) { s_pre_cancel = false; s_pre_req = 0; pre_end(&pre); }
+        if (linked && pre.preset == 0 && s_pre_req >= 1 && s_pre_req <= PRESET_N) {
+            pre.preset = s_pre_req;
+            pre.step = 0;
+            s_pre_req = 0;
+            s_gyro_on = false;                           // the preset owns the joints
+            s_pre_run = pre.preset;
+            pre_begin_step(&pre, now);
+            ESP_LOGI(TAG, "preset %d started", pre.preset);
+        } else if (!linked) {
+            s_pre_req = 0;
+        }
+        if (linked && pre.preset) pre_tick(&pre, esp_timer_get_time());
+
         // 4) searching: DISCOVER + channel hopping / linked: commands
         if (!linked) {
             if (now - last_disc >= DISCOVER_EVERY_US) { send_text(ARM_PKT_DISCOVER, seq++, "hello", true); last_disc = now; }
@@ -541,10 +670,12 @@ static void arm_task(void *arg) {
 }
 
 // ---------------------------------------------------------------- rows (label + [-] slider [+])
+// The scissor lift is wired the other way round: its saved MAX angle is the LOWEST position and the saved MIN angle the
+// HIGHEST. The watch therefore shows height, 0 % (MIN) = lowest = angle s_smax, 100 % (MAX) = highest = angle s_smin.
 static int lift_pct(void) {
     int span = s_smax - s_smin;
     if (span < 1) span = 1;
-    return clampi(((int)s_ang[3] - s_smin) * 100 / span, 0, 100);
+    return clampi((s_smax - (int)s_ang[3]) * 100 / span, 0, 100);
 }
 
 static int row_get(int r) {
@@ -576,7 +707,7 @@ static void row_apply(int r, int v) {                      // user changed row r
         case R_S1: case R_S2: case R_S3: joint_set(r - R_S1, v, true); break;
         case R_LIFT: {
             int span = s_smax - s_smin;
-            joint_set(3, s_smin + (v * span + 50) / 100, true);
+            joint_set(3, s_smax - (v * span + 50) / 100, true);
             break;
         }
         case R_O1: case R_O2: case R_O3: case R_O4:
@@ -604,6 +735,9 @@ static void row_refresh(int r) {
     if (!lv_obj_has_state(ro->sl, LV_STATE_PRESSED) && row_idle(r)) lv_slider_set_value(ro->sl, v, LV_ANIM_OFF);
 }
 
+// gyro or a running preset own the joints: touch edits of them are ignored (the lift S4 is only owned by the gyro)
+static bool joints_locked(int r) { return (s_gyro_on && r <= R_LIFT) || (s_pre_run && r <= R_S3); }
+
 static void row_slider_cb(lv_event_t *e) {
     int r = (int)(intptr_t)lv_event_get_user_data(e);
     lv_event_code_t c = lv_event_get_code(e);
@@ -614,7 +748,7 @@ static void row_slider_cb(lv_event_t *e) {
         else if (r >= R_CMIN && r <= R_SMAX) slot_resend(SL_TEST);
         return;
     }
-    if (s_gyro_on && r <= R_LIFT) return;                  // gyro owns the joints
+    if (joints_locked(r)) return;                          // gyro / preset own the joints
     int v = clampi(lv_slider_get_value(lv_event_get_target(e)), ROW_LO[r], ROW_HI[r]);
     if (r == R_S1) v = clampi(v, s_cmin, s_cmax);
     row_apply(r, v);
@@ -625,7 +759,7 @@ static void row_step_cb(lv_event_t *e) {
     int ud = (int)(intptr_t)lv_event_get_user_data(e);     // rid * 2 + (plus ? 1 : 0)
     int r = ud / 2, dir = (ud & 1) ? 1 : -1;
     int step = (lv_event_get_code(e) == LV_EVENT_LONG_PRESSED_REPEAT) ? 5 : 1;
-    if (s_gyro_on && r <= R_LIFT) return;
+    if (joints_locked(r)) return;
     int v = clampi(row_get(r) + dir * step, ROW_LO[r], ROW_HI[r]);
     if (r == R_S1) v = clampi(v, s_cmin, s_cmax);
     row_apply(r, v);
@@ -686,12 +820,42 @@ static lv_obj_t *new_page(lv_obj_t *root, int y, int h) {
 
 static void build_page(int pg);
 
+// Frees the widgets of a page (the empty container stays) and forgets every pointer into them.
+static void page_destroy(int pg) {
+    if (!s_built[pg]) return;
+    lv_obj_clean(s_page[pg]);
+    s_built[pg] = false;
+    switch (pg) {
+        case PG_ARM:  for (int r = R_S1; r <= R_S3; r++) memset(&s_row[r], 0, sizeof(s_row[r])); break;
+        case PG_LIFT: memset(&s_row[R_LIFT], 0, sizeof(s_row[R_LIFT])); s_lift_info = NULL; break;
+        case PG_GYRO:
+            memset(&s_row[R_GAIN], 0, sizeof(s_row[R_GAIN]));
+            s_gyro_btn = s_gyro_lbl = s_inv_btn = s_inv_lbl = s_gyro_info = NULL;
+            for (int i = 0; i < 3; i++) s_ax_lbl[i] = s_ax_en_btn[i] = s_ax_en_lbl[i] = s_ax_inv_btn[i] = s_ax_inv_lbl[i] = NULL;
+            break;
+        case PG_ACT:
+            for (int i = 0; i < 8; i++) s_act_btn[i] = s_act_btn_lbl[i] = NULL;
+            s_mode_btn = s_mode_lbl = s_idle_btn = s_idle_lbl = NULL;
+            break;
+        case PG_PRE:
+            for (int i = 0; i < 4; i++) s_pre_btn[i] = NULL;
+            s_pre_info = s_sh_btn = s_sh_lbl = s_cl_btn = s_cl_lbl = NULL;
+            break;
+    }
+}
+
 static void show_page(int pg) {
     if (!s_built[pg]) {
+        // The internal RAM only has room for ONE page next to the radio, SD card and Bluetooth, so the page we leave is
+        // freed before the next one is built. (Before, pages piled up: after ARM + LIFT the guard below refused GYRO,
+        // ACT and every later page, and the tab did nothing.)
+        bool freed_other = false;
+        for (int i = 0; i < PG_N; i++) if (i != pg && s_built[i]) { page_destroy(i); freed_other = true; }
         // Building a page costs a few KB of internal RAM. Do not go below a safe reserve (the SD card needs DMA memory).
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 11000 ||
             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < 5000) {
             ESP_LOGW(TAG, "page %d not built: low internal RAM", pg);
+            if (freed_other) build_page(s_cur_page);        // put the page we were on back (its memory was just released)
             return;
         }
         build_page(pg);
@@ -710,33 +874,36 @@ static void home_cb(lv_event_t *e) {
     for (int j = 0; j < 4; j++) { s_ang[j] = joint_clamp(j, 90); s_ang_ms[j] = now_ms(); }
     s_gyro_zero_req = false;
     s_anchor_ver++;
+    s_pre_cancel = true;
     cmd_once("home");
 }
 
 static void idle_cb(lv_event_t *e) {
     (void)e;
     s_gyro_on = false;
+    s_pre_cancel = true;
     cmd_once("detach");
 }
 
 static void stop_cb(lv_event_t *e) {
     (void)e;
-    s_gyro_on = false;                                     // STOP always ends gyro control too
+    s_gyro_on = false;                                     // STOP always ends gyro control and any preset too
+    s_pre_cancel = true;
     cmd_once("stop");
 }
 
 static void claw_preset_cb(lv_event_t *e) {
-    int i = (int)(intptr_t)lv_event_get_user_data(e);      // 0 close, 1 mid, 2 open
-    if (s_gyro_on) return;
-    int v = i == 0 ? s_cmin : (i == 1 ? (s_cmin + s_cmax) / 2 : s_cmax);
-    joint_set(0, v, true);
-    slot_resend(SL_S1);
+    int i = (int)(intptr_t)lv_event_get_user_data(e);      // 0 close, 1 mid, 2 open: the claw is S3
+    if (s_gyro_on || s_pre_run) return;
+    int v = i == 0 ? 0 : (i == 1 ? 90 : 180);
+    joint_set(J_CLAW, v, true);
+    slot_resend(SL_S3);
 }
 
 static void lift_preset_cb(lv_event_t *e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);      // 0 min, 1 mid, 2 max
     if (s_gyro_on) return;
-    int v = i == 0 ? s_smin : (i == 1 ? (s_smin + s_smax) / 2 : s_smax);
+    int v = i == 0 ? s_smax : (i == 1 ? (s_smin + s_smax) / 2 : s_smin);     // MIN = lowest (angle s_smax), MAX = highest (angle s_smin)
     joint_set(3, v, true);
     slot_resend(SL_S4);
 }
@@ -754,7 +921,7 @@ static void lift_nudge_cb(lv_event_t *e) {
 
 static void gyro_cb(lv_event_t *e) {
     (void)e;
-    if (!s_link_ok || s_state != 1) return;
+    if (!s_link_ok || s_state != 1 || s_pre_run) return;
     bool on = !s_gyro_on;
     if (on) s_gyro_state = G_CALIB;
     s_gyro_on = on;
@@ -786,8 +953,20 @@ static void ax_inv_cb(lv_event_t *e) {
 static void act_cb(lv_event_t *e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     s_gyro_on = false;
+    s_pre_cancel = true;                                   // the arm's own action takes over
     cmd_once(s_act_loop_mode ? "action_loop %d" : "action_run %d", i + 1);
 }
+
+static void preset_cb(lv_event_t *e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!s_link_ok || s_state != 1) return;
+    if (s_pre_run) { s_pre_cancel = true; return; }        // tap again while it runs = stop where it is
+    s_gyro_on = false;
+    s_pre_req = i + 1;
+}
+
+static void sh_dir_cb(lv_event_t *e) { (void)e; if (s_pre_run) return; s_sh_down180 = !s_sh_down180; prefs_save(); }
+static void cl_dir_cb(lv_event_t *e) { (void)e; if (s_pre_run) return; s_cl_open180 = !s_cl_open180; prefs_save(); }
 
 static void act_mode_cb(lv_event_t *e) { (void)e; s_act_loop_mode = !s_act_loop_mode; }
 static void act_sync_cb(lv_event_t *e) { (void)e; cmd_once("action_get"); cmd_once("status"); cmd_once("cal_get"); }
@@ -836,7 +1015,7 @@ static void ui_timer_cb(lv_timer_t *t) {
     bool gon = s_gyro_on;
     set_btn(s_gyro_btn, s_gyro_lbl, gon, 0x2E7D32, "GYRO: ON", "GYRO: OFF");
     set_btn(s_inv_btn, s_inv_lbl, s_invert, 0xEF6C00, "INVERT: ON", "INVERT: OFF");
-    static const char *AXN[3] = { "ROLL -> S2 ARM", "PITCH -> S3 SHOULDER", "YAW -> S1 CLAW" };
+    static const char *AXN[3] = { "ROLL -> S2 ARM", "PITCH -> S3 CLAW", "YAW -> S1 WRIST" };
     for (int i = 0; i < 3; i++) {
         set_btn(s_ax_en_btn[i], s_ax_en_lbl[i], s_ax_en & (1 << i), 0x2E7D32, "ON", "OFF");
         set_btn(s_ax_inv_btn[i], s_ax_inv_lbl[i], s_ax_inv & (1 << i), 0xEF6C00, "INV", "inv");
@@ -864,11 +1043,23 @@ static void ui_timer_cb(lv_timer_t *t) {
     set_btn(s_mode_btn, s_mode_lbl, s_act_loop_mode, 0x6A1B9A, "LOOP", "RUN");
     set_btn(s_idle_btn, s_idle_lbl, s_idle_on, 0x2E7D32, "AUTO-IDLE ON", "AUTO-IDLE OFF");
     }
+
+    // preset page
+    if (s_built[PG_PRE]) {
+        int run = s_pre_run;
+        for (int i = 0; i < PRESET_N; i++)
+            lv_obj_set_style_bg_color(s_pre_btn[i], run == i + 1 ? lv_color_hex(0x2E7D32) : lv_color_hex(0x6A1B9A), 0);
+        if (run) lv_label_set_text_fmt(s_pre_info, "Running: step %d / %d   (tap again = stop)", s_pre_step, PRESETS[run - 1].n);
+        else lv_label_set_text(s_pre_info, "Ready. Tap a preset to run it.");
+        lv_label_set_text_fmt(s_sh_lbl, "SHOULDER DOWN = %d", s_sh_down180 ? 180 : 0);
+        lv_label_set_text_fmt(s_cl_lbl, "CLAW OPEN = %d", s_cl_open180 ? 180 : 0);
+    }
 }
 
 // Stops the tx task and closes the radio (used on a failed start and when the app is closed).
 static void link_stop(void) {
     s_gyro_on = false;
+    s_pre_cancel = true;
     s_run = false;
     for (int i = 0; i < 100 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
     robot_link_set_rx_cb(NULL);
@@ -877,6 +1068,7 @@ static void link_stop(void) {
 
 static void on_close(void) {
     s_gyro_on = false;
+    s_pre_cancel = true;
     s_run = false;
     for (int i = 0; i < 100 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
     robot_link_set_rx_cb(NULL);
@@ -892,15 +1084,15 @@ static void build_page(int which) {
     switch (which) {
     case PG_ARM: {
     // ---- ARM page ----
-    make_row(pg, R_S1, 0, "S1 CLAW  (deg)", 0x38BDF8);
+    make_row(pg, R_S1, 0, "S1 WRIST  (deg)", 0x38BDF8);
     make_row(pg, R_S2, 64, "S2 ARM  (deg)", 0x38BDF8);
-    make_row(pg, R_S3, 128, "S3 SHOULDER  (deg)", 0x38BDF8);
+    make_row(pg, R_S3, 128, "S3 CLAW  (deg)", 0x38BDF8);
     static const char *CP[3] = { "CLOSE", "MID", "OPEN" };
     for (int i = 0; i < 3; i++) {
         lv_obj_t *b = apps_button(pg, 15 + i * 130, 202, 120, 52, i == 1 ? lv_color_hex(0x0284C7) : lv_color_hex(0x0369A1), CP[i], &lv_font_montserrat_20);
         lv_obj_add_event_cb(b, claw_preset_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
-    mk_label(pg, "Claw presets use the saved claw range.\n+ / - : tap = 1 deg, hold = 5 deg", &lv_font_montserrat_14,
+    mk_label(pg, "CLOSE / MID / OPEN move the claw (S3): 0 / 90 / 180.\n+ / - : tap = 1 deg, hold = 5 deg", &lv_font_montserrat_14,
              lv_color_hex(0x6B7688), 15, 262, 380, LV_TEXT_ALIGN_CENTER);
 
         break;
@@ -920,7 +1112,7 @@ static void build_page(int which) {
         lv_obj_t *b = apps_button(pg, 15 + i * 130, 160, 120, 64, i == 1 ? lv_color_hex(0x0284C7) : lv_color_hex(0x0369A1), MN[i], &lv_font_montserrat_20);
         lv_obj_add_event_cb(b, lift_preset_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
-    mk_label(pg, "Height 0 % = saved bottom end,\n100 % = saved top end.", &lv_font_montserrat_14,
+    mk_label(pg, "Height 0 % = MIN = lowest,\n100 % = MAX = highest.", &lv_font_montserrat_14,
              lv_color_hex(0x6B7688), 15, 240, 380, LV_TEXT_ALIGN_CENTER);
 
         break;
@@ -971,6 +1163,26 @@ static void build_page(int which) {
 
         break;
     }
+    case PG_PRE: {
+    // ---- PRESET page ----
+    for (int i = 0; i < PRESET_N && i < 4; i++) {
+        s_pre_btn[i] = apps_button(pg, 15, i * 70, 380, 62, lv_color_hex(0x6A1B9A), PRESETS[i].label, &lv_font_montserrat_20);
+        lv_obj_add_event_cb(s_pre_btn[i], preset_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+    int y = (PRESET_N < 4 ? PRESET_N : 4) * 70;
+    s_pre_info = mk_label(pg, "", &lv_font_montserrat_14, lv_color_hex(0x7DD3FC), 15, y + 2, 380, LV_TEXT_ALIGN_CENTER);
+    lv_label_set_long_mode(s_pre_info, LV_LABEL_LONG_WRAP);
+    s_sh_btn = apps_button(pg, 15, y + 44, 187, 44, lv_color_hex(0x2A3342), "", &lv_font_montserrat_14);
+    s_sh_lbl = lv_obj_get_child(s_sh_btn, 0);
+    lv_obj_add_event_cb(s_sh_btn, sh_dir_cb, LV_EVENT_CLICKED, NULL);
+    s_cl_btn = apps_button(pg, 208, y + 44, 187, 44, lv_color_hex(0x2A3342), "", &lv_font_montserrat_14);
+    s_cl_lbl = lv_obj_get_child(s_cl_btn, 0);
+    lv_obj_add_event_cb(s_cl_btn, cl_dir_cb, LV_EVENT_CLICKED, NULL);
+    mk_label(pg, "Shoulder = S2 ARM.  If a preset moves the wrong\nway, tap SHOULDER / CLAW to flip it (saved).\nSTOP cancels a running preset.", &lv_font_montserrat_14,
+             lv_color_hex(0x6B7688), 15, y + 96, 380, LV_TEXT_ALIGN_CENTER);
+
+        break;
+    }
     }
 }
 
@@ -988,6 +1200,8 @@ void apps_open_hand(lv_event_t *e) {
     s_cmin = 0; s_cmax = 180; s_smin = 0; s_smax = 180;
     s_idle_on = false; s_act_running = s_act_slot = s_act_looping = 0; s_act_loop_mode = false; s_got_status = false;
     s_gyro_on = false; s_gyro_zero_req = false; s_gyro_state = G_OFF; s_anchor_ver = 0;
+    s_pre_req = 0; s_pre_cancel = false; s_pre_run = 0; s_pre_step = 0;
+    s_cur_page = PG_ARM;
     for (int i = 0; i < 3; i++) s_gyro_delta[i] = 0;
     s_state = 0; s_rx_total = 0; s_bcast = false; s_rx_r = s_rx_w = 0;
     memset(s_row, 0, sizeof(s_row));
@@ -999,9 +1213,9 @@ void apps_open_hand(lv_event_t *e) {
     heap_log("open");
 
     // ---- tab row ----
-    static const char *TN[PG_N] = { "ARM", "LIFT", "GYRO", "ACT" };
+    static const char *TN[PG_N] = { "ARM", "LIFT", "GYRO", "ACT", "PRESET" };
     for (int i = 0; i < PG_N; i++) {
-        s_tab[i] = apps_button(root, 15 + i * 96, 78, 89, 40, lv_color_hex(0x2A3342), TN[i], &lv_font_montserrat_14);
+        s_tab[i] = apps_button(root, 15 + i * 76, 78, 70, 40, lv_color_hex(0x2A3342), TN[i], &lv_font_montserrat_14);
         lv_obj_add_event_cb(s_tab[i], tab_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         s_page[i] = new_page(root, 124, 314);
     }
