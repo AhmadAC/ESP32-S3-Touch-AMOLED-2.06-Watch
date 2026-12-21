@@ -18,6 +18,8 @@
 // Packets: see arm_packet_t in robot_link.h. Receiver: robot_receivers/hand_receiver/hand_receiver.ino.
 #include "apps_hub.h"
 #include "robot_link.h"
+#include "task_util.h"
+#include "esp_heap_caps.h"
 #include "qmi8658.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -88,6 +90,18 @@ static volatile bool s_bcast = false;
 static volatile bool s_run = false;
 static volatile bool s_link_ok = false;
 static TaskHandle_t s_task = NULL;
+static bool s_built[PG_N];                             // pages are built the first time they are shown (saves internal RAM)
+static const char *s_fail_msg = "";
+#define LOW_DMA_BYTES        6144                      // below this the SD card / Wi-Fi can no longer allocate: shut the link down instead of crashing
+#define ARM_TASK_STACK       5120
+
+static void heap_log(const char *where) {
+    ESP_LOGI(TAG, "[heap] %s: internal free %u (largest %u, DMA largest %u) | PSRAM free %u", where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
 
 // ---- outgoing commands ----
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -670,7 +684,10 @@ static lv_obj_t *new_page(lv_obj_t *root, int y, int h) {
     return p;
 }
 
+static void build_page(int pg);
+
 static void show_page(int pg) {
+    if (!s_built[pg]) build_page(pg);
     s_cur_page = pg;
     for (int i = 0; i < PG_N; i++) {
         if (i == pg) lv_obj_remove_flag(s_page[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(s_page[i], LV_OBJ_FLAG_HIDDEN);
@@ -792,7 +809,7 @@ static void ui_timer_cb(lv_timer_t *t) {
     if (!linked || !s_link_ok) {
         lv_obj_remove_flag(s_search_panel, LV_OBJ_FLAG_HIDDEN);
         if (!s_link_ok) {
-            lv_label_set_text(s_search_lbl, "ESP-NOW could not start.\nTurn the hotspot off and try again.");
+            lv_label_set_text(s_search_lbl, s_fail_msg);
         } else {
             uint32_t sent = 0, failed = 0;
             robot_link_tx_stats(&sent, &failed);
@@ -804,9 +821,10 @@ static void ui_timer_cb(lv_timer_t *t) {
     lv_obj_add_flag(s_search_panel, LV_OBJ_FLAG_HIDDEN);
 
     for (int r = 0; r < R_N; r++) row_refresh(r);
-    lv_label_set_text_fmt(s_lift_info, "S4 angle %d deg   range %d - %d", s_ang[3], s_smin, s_smax);
+    if (s_built[PG_LIFT]) lv_label_set_text_fmt(s_lift_info, "S4 angle %d deg   range %d - %d", s_ang[3], s_smin, s_smax);
 
     // gyro page
+    if (s_built[PG_GYRO]) {
     bool gon = s_gyro_on;
     set_btn(s_gyro_btn, s_gyro_lbl, gon, 0x2E7D32, "GYRO: ON", "GYRO: OFF");
     set_btn(s_inv_btn, s_inv_lbl, s_invert, 0xEF6C00, "INVERT: ON", "INVERT: OFF");
@@ -823,8 +841,10 @@ static void ui_timer_cb(lv_timer_t *t) {
         case G_MISSING: lv_label_set_text(s_gyro_info, "IMU (QMI8658) not found"); break;
         default:        lv_label_set_text(s_gyro_info, "Gyro off"); break;
     }
+    }
 
     // action page
+    if (s_built[PG_ACT]) {
     if (s_act_names_dirty) {
         s_act_names_dirty = false;
         for (int i = 0; i < 8; i++) lv_label_set_text(s_act_btn_lbl[i], s_act_name[i]);
@@ -835,52 +855,35 @@ static void ui_timer_cb(lv_timer_t *t) {
     }
     set_btn(s_mode_btn, s_mode_lbl, s_act_loop_mode, 0x6A1B9A, "LOOP", "RUN");
     set_btn(s_idle_btn, s_idle_lbl, s_idle_on, 0x2E7D32, "AUTO-IDLE ON", "AUTO-IDLE OFF");
+    }
+}
+
+// Stops the tx task and closes the radio (used on a failed start and when the app is closed).
+static void link_stop(void) {
+    s_gyro_on = false;
+    s_run = false;
+    for (int i = 0; i < 100 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    robot_link_set_rx_cb(NULL);
+    robot_link_close();
 }
 
 static void on_close(void) {
     s_gyro_on = false;
     s_run = false;
-    for (int i = 0; i < 40 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    for (int i = 0; i < 100 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
     robot_link_set_rx_cb(NULL);
     robot_link_close();
     if (s_timer) { lv_timer_delete(s_timer); s_timer = NULL; }
     s_gyro_state = G_OFF;
 }
 
-// ---------------------------------------------------------------- build
-void apps_open_hand(lv_event_t *e) {
-    (void)e;
-    lv_obj_t *root = apps_begin("Arm", lv_color_hex(0xFFB74D), on_close, true);
-    if (!root) return;
-
-    static const char *DEF_NAMES[8] = { "Home", "Open & Lift", "Grab & Lower", "Pick & Place", "Wave", "Sweep", "Rest", "Nod" };
-    for (int i = 0; i < 8; i++) strcpy(s_act_name[i], DEF_NAMES[i]);
-    s_act_names_dirty = true;
-    for (int j = 0; j < 4; j++) { s_ang[j] = 90; s_off[j] = 0; s_ang_ms[j] = 0; }
-    for (int r = 0; r < R_N; r++) s_edit_ms[r] = 0;
-    s_cmin = 0; s_cmax = 180; s_smin = 0; s_smax = 180;
-    s_idle_on = false; s_act_running = s_act_slot = s_act_looping = 0; s_act_loop_mode = false; s_got_status = false;
-    s_gyro_on = false; s_gyro_zero_req = false; s_gyro_state = G_OFF; s_anchor_ver = 0;
-    for (int i = 0; i < 3; i++) s_gyro_delta[i] = 0;
-    s_state = 0; s_rx_total = 0; s_bcast = false; s_rx_r = s_rx_w = 0;
-    memset(s_row, 0, sizeof(s_row));
-    queue_clear();
-    prefs_load();
-
-    robot_link_set_rx_cb(on_rx);
-    s_link_ok = (robot_link_open(ROBOT_HAND) == ESP_OK);
-    if (!s_link_ok) { robot_link_set_rx_cb(NULL); ESP_LOGE(TAG, "ESP-NOW could not start"); }
-
-    // ---- tab row ----
-    static const char *TN[PG_N] = { "ARM", "LIFT", "GYRO", "ACT" };
-    for (int i = 0; i < PG_N; i++) {
-        s_tab[i] = apps_button(root, 15 + i * 96, 78, 89, 40, lv_color_hex(0x2A3342), TN[i], &lv_font_montserrat_14);
-        lv_obj_add_event_cb(s_tab[i], tab_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        s_page[i] = new_page(root, 124, 314);
-    }
-
+static void build_page(int which) {
+    if (which < 0 || which >= PG_N || s_built[which]) return;
+    s_built[which] = true;
+    lv_obj_t *pg = s_page[which];
+    switch (which) {
+    case PG_ARM: {
     // ---- ARM page ----
-    lv_obj_t *pg = s_page[PG_ARM];
     make_row(pg, R_S1, 0, "S1 CLAW  (deg)", 0x38BDF8);
     make_row(pg, R_S2, 64, "S2 ARM  (deg)", 0x38BDF8);
     make_row(pg, R_S3, 128, "S3 SHOULDER  (deg)", 0x38BDF8);
@@ -892,8 +895,10 @@ void apps_open_hand(lv_event_t *e) {
     mk_label(pg, "Claw presets use the saved claw range.\n+ / - : tap = 1 deg, hold = 5 deg", &lv_font_montserrat_14,
              lv_color_hex(0x6B7688), 15, 262, 380, LV_TEXT_ALIGN_CENTER);
 
+        break;
+    }
+    case PG_LIFT: {
     // ---- LIFT page ----
-    pg = s_page[PG_LIFT];
     make_row(pg, R_LIFT, 0, "SCISSOR LIFT HEIGHT  (S4)", 0xFBBF24);
     s_lift_info = mk_label(pg, "", &lv_font_montserrat_14, lv_color_hex(0xFBBF24), 15, 66, 380, LV_TEXT_ALIGN_CENTER);
     static const char *LN[4] = { "-10%", "-1%", "+1%", "+10%" };
@@ -910,8 +915,10 @@ void apps_open_hand(lv_event_t *e) {
     mk_label(pg, "Height 0 % = saved bottom end,\n100 % = saved top end.", &lv_font_montserrat_14,
              lv_color_hex(0x6B7688), 15, 240, 380, LV_TEXT_ALIGN_CENTER);
 
+        break;
+    }
+    case PG_GYRO: {
     // ---- GYRO page ----
-    pg = s_page[PG_GYRO];
     s_gyro_btn = apps_button(pg, 15, 0, 185, 50, lv_color_hex(0x2A3342), "GYRO: OFF", &lv_font_montserrat_20);
     s_gyro_lbl = lv_obj_get_child(s_gyro_btn, 0);
     lv_obj_add_event_cb(s_gyro_btn, gyro_cb, LV_EVENT_CLICKED, NULL);
@@ -933,8 +940,11 @@ void apps_open_hand(lv_event_t *e) {
     }
     s_gyro_info = mk_label(pg, "", &lv_font_montserrat_14, lv_color_hex(0x7DD3FC), 15, 296, 380, LV_TEXT_ALIGN_CENTER);
 
+        break;
+    }
+    case PG_ACT: {
     // ---- ACT page ----
-    pg = s_page[PG_ACT];
+    s_act_names_dirty = true;
     for (int i = 0; i < 8; i++) {
         s_act_btn[i] = apps_button(pg, 15 + (i % 2) * 193, (i / 2) * 58, 187, 52, lv_color_hex(0x2A3342), "", &lv_font_montserrat_14);
         s_act_btn_lbl[i] = lv_obj_get_child(s_act_btn[i], 0);
@@ -950,6 +960,43 @@ void apps_open_hand(lv_event_t *e) {
     lv_obj_add_event_cb(sb, act_sync_cb, LV_EVENT_CLICKED, NULL);
     mk_label(pg, "Tap an action to run it (RUN) or repeat it (LOOP).\nPrograms are edited in the web control centre.", &lv_font_montserrat_14,
              lv_color_hex(0x6B7688), 15, 288, 380, LV_TEXT_ALIGN_CENTER);
+
+        break;
+    }
+    }
+}
+
+// ---------------------------------------------------------------- build
+void apps_open_hand(lv_event_t *e) {
+    (void)e;
+    lv_obj_t *root = apps_begin("Arm", lv_color_hex(0xFFB74D), on_close, true);
+    if (!root) return;
+
+    static const char *DEF_NAMES[8] = { "Home", "Open & Lift", "Grab & Lower", "Pick & Place", "Wave", "Sweep", "Rest", "Nod" };
+    for (int i = 0; i < 8; i++) strcpy(s_act_name[i], DEF_NAMES[i]);
+    s_act_names_dirty = true;
+    for (int j = 0; j < 4; j++) { s_ang[j] = 90; s_off[j] = 0; s_ang_ms[j] = 0; }
+    for (int r = 0; r < R_N; r++) s_edit_ms[r] = 0;
+    s_cmin = 0; s_cmax = 180; s_smin = 0; s_smax = 180;
+    s_idle_on = false; s_act_running = s_act_slot = s_act_looping = 0; s_act_loop_mode = false; s_got_status = false;
+    s_gyro_on = false; s_gyro_zero_req = false; s_gyro_state = G_OFF; s_anchor_ver = 0;
+    for (int i = 0; i < 3; i++) s_gyro_delta[i] = 0;
+    s_state = 0; s_rx_total = 0; s_bcast = false; s_rx_r = s_rx_w = 0;
+    memset(s_row, 0, sizeof(s_row));
+    memset(s_built, 0, sizeof(s_built));
+    s_fail_msg = "";
+    s_link_ok = false;
+    queue_clear();
+    prefs_load();
+    heap_log("open");
+
+    // ---- tab row ----
+    static const char *TN[PG_N] = { "ARM", "LIFT", "GYRO", "ACT" };
+    for (int i = 0; i < PG_N; i++) {
+        s_tab[i] = apps_button(root, 15 + i * 96, 78, 89, 40, lv_color_hex(0x2A3342), TN[i], &lv_font_montserrat_14);
+        lv_obj_add_event_cb(s_tab[i], tab_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        s_page[i] = new_page(root, 124, 314);
+    }
 
     show_page(PG_ARM);
 
@@ -974,8 +1021,34 @@ void apps_open_hand(lv_event_t *e) {
     s_search_lbl = mk_label(s_search_panel, "", &lv_font_montserrat_20, lv_color_white(), 15, 80, 380, LV_TEXT_ALIGN_CENTER);
     lv_label_set_long_mode(s_search_lbl, LV_LABEL_LONG_WRAP);
 
+    // ---- radio + tx task (started LAST, after the screen is built, so a low-memory start can be backed out cleanly) ----
+    heap_log("ui built");
+    robot_link_set_rx_cb(on_rx);
+    s_link_ok = (robot_link_open(ROBOT_HAND) == ESP_OK);
+    if (!s_link_ok) {
+        robot_link_set_rx_cb(NULL);
+        s_fail_msg = "ESP-NOW could not start.\nTurn the hotspot off and try again.";
+        ESP_LOGE(TAG, "ESP-NOW could not start");
+    }
+    heap_log("radio open");
     s_run = s_link_ok;
-    if (s_link_ok) xTaskCreate(arm_task, "arm_tx", 6144, NULL, 5, &s_task);
+    if (s_link_ok && task_create_retry(arm_task, "arm_tx", ARM_TASK_STACK, NULL, 5, &s_task, 4) != pdPASS) {
+        s_task = NULL;
+        link_stop();
+        s_link_ok = false;
+        s_fail_msg = "Not enough memory for the arm link.\nGo back and try again.";
+        ESP_LOGE(TAG, "arm_tx task could not start (no internal RAM)");
+    }
+    if (s_link_ok) {
+        size_t dma = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (dma < LOW_DMA_BYTES) {          // the SD card / Wi-Fi need a little DMA RAM: running out of it aborts the watch
+            ESP_LOGE(TAG, "low memory after start (DMA largest %u B): shutting the link down", (unsigned)dma);
+            link_stop();
+            s_link_ok = false;
+            s_fail_msg = "Not enough memory for the arm link.\nGo back and try again.";
+        }
+    }
+    heap_log("started");
     s_timer = lv_timer_create(ui_timer_cb, 100, NULL);
     for (int r = 0; r < R_N; r++) row_refresh(r);
     ui_timer_cb(NULL);
