@@ -92,7 +92,7 @@ static volatile bool s_link_ok = false;
 static TaskHandle_t s_task = NULL;
 static bool s_built[PG_N];                             // pages are built the first time they are shown (saves internal RAM)
 static const char *s_fail_msg = "";
-#define LOW_DMA_BYTES        6144                      // below this the SD card / Wi-Fi can no longer allocate: shut the link down instead of crashing
+#define LOW_DMA_BYTES        4096                      // below this the SD card / Wi-Fi can no longer allocate: shut the link down instead of crashing
 #define ARM_TASK_STACK       5120
 
 static void heap_log(const char *where) {
@@ -537,7 +537,7 @@ static void arm_task(void *arg) {
     if (imu_ready) qmi8658_deinit();
     s_gyro_state = G_OFF;
     s_task = NULL;
-    vTaskDelete(NULL);
+    // No vTaskDelete: this runs on a permanent PSRAM-stack worker (media_task_run) and simply returns.
 }
 
 // ---------------------------------------------------------------- rows (label + [-] slider [+])
@@ -687,7 +687,15 @@ static lv_obj_t *new_page(lv_obj_t *root, int y, int h) {
 static void build_page(int pg);
 
 static void show_page(int pg) {
-    if (!s_built[pg]) build_page(pg);
+    if (!s_built[pg]) {
+        // Building a page costs a few KB of internal RAM. Do not go below a safe reserve (the SD card needs DMA memory).
+        if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 11000 ||
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < 5000) {
+            ESP_LOGW(TAG, "page %d not built: low internal RAM", pg);
+            return;
+        }
+        build_page(pg);
+    }
     s_cur_page = pg;
     for (int i = 0; i < PG_N; i++) {
         if (i == pg) lv_obj_remove_flag(s_page[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(s_page[i], LV_OBJ_FLAG_HIDDEN);
@@ -1032,7 +1040,10 @@ void apps_open_hand(lv_event_t *e) {
     }
     heap_log("radio open");
     s_run = s_link_ok;
-    if (s_link_ok && task_create_retry(arm_task, "arm_tx", ARM_TASK_STACK, NULL, 5, &s_task, 4) != pdPASS) {
+    // The tx task runs on a PSRAM-stack worker: the internal RAM is too full for a 5 KB stack (a free 9 KB block is the
+    // largest piece left, and the SD card / Wi-Fi need the remainder as DMA memory). Falls back to a normal task.
+    if (s_link_ok && media_task_run(arm_task, NULL, 5, &s_task) != pdPASS &&
+        task_create_retry(arm_task, "arm_tx", ARM_TASK_STACK, NULL, 5, &s_task, 4) != pdPASS) {
         s_task = NULL;
         link_stop();
         s_link_ok = false;
