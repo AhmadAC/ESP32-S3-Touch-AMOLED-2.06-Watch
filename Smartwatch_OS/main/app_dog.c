@@ -191,6 +191,16 @@ static void gesture_dispatch(void) {
     s_gseq = (uint8_t)(s_gseq + 1);                   // last: the dog runs the gesture when it sees a new counter
 }
 
+// STOP: halt whatever the dog is doing, right now. Zeroing the throttle is not enough: Crawl, Leap, Step... are animations
+// the dog runs on its own, and idle drive packets do not cancel them. So drop everything queued and send RELAX at once
+// (the dog's "stop": cancels the running animation and relaxes the servos, also while the obstacle lock is on).
+static void request_stop(void) {
+    stop_all();
+    gq_clear();
+    gq_push(DOG_G_RELAX);
+    s_gesture_until_ms = now_ms();                    // the previous gesture's hold window must not delay the STOP
+}
+
 bool app_dog_send_gesture(uint8_t id) {
     if (id == DOG_G_NONE || id >= DOG_G_COUNT) return false;
     if (!s_open || !s_linked) return false;
@@ -265,7 +275,7 @@ static void sensor_fire(bool trip) {
         ESP_LOGI(TAG, "obstacle TRIPPED: action %d, audio %d", (int)s_cfg.trip_act, (int)s_cfg.trip_aud);
         switch (s_cfg.trip_act) {
             case DOG_TA_SIT:  stop_all(); gq_push(DOG_G_SIT); break;
-            case DOG_TA_STOP: stop_all(); break;
+            case DOG_TA_STOP: request_stop(); break;
             case DOG_TA_BACK: s_steer = 0; s_thr = (int8_t)-s_speed; update_cmd(); break;
             default: break;
         }
@@ -284,7 +294,7 @@ static void sensor_fire(bool trip) {
 // ---------------------------------------------------------------- UI entry points (LVGL thread)
 void app_dog_stop(void) {
     s_gyro_on = false;
-    stop_all();
+    request_stop();
 }
 
 void app_dog_set_speed(uint8_t pct) {

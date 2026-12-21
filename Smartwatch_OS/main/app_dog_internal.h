@@ -47,7 +47,7 @@ void app_dog_get_view(dog_view_t *v);
 // Returns false when the dog is not linked (nothing is queued).
 bool app_dog_send_gesture(uint8_t id);
 
-void app_dog_stop(void);                      // STOP: stops walking and ends gyro mode
+void app_dog_stop(void);                      // STOP: ends gyro mode, halts any running animation (crawl, leap...) and relaxes the dog
 void app_dog_set_speed(uint8_t pct);          // 20..100
 void app_dog_gyro_toggle(void);
 void app_dog_gyro_zero(void);
