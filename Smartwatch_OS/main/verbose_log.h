@@ -21,7 +21,7 @@
 #include "esp_log.h"
 
 #ifndef VERBOSE_LOG_ENABLED
-#define VERBOSE_LOG_ENABLED 1
+#define VERBOSE_LOG_ENABLED 0
 #endif
 
 #define VLOG_STATUS_PERIOD_MS  15000

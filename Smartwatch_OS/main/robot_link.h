@@ -129,6 +129,31 @@ typedef struct __attribute__((packed)) {
     uint8_t flags;      // STATUS: DOG_FLAG_*
 } dog_packet_t;
 
+// Ultrasonic sensor GPIO pins (stored in the dog's NVS). Short dog_pins_packet_t, same 'W','D' magic.
+//   PINS_GET  watch -> dog   "which pins do you use?"
+//   PINS_SET  watch -> dog   "use and save these pins"
+//   PINS      dog -> watch   pins the dog uses now + result; seq is copied from the request
+#define DOG_PKT_PINS_GET        4
+#define DOG_PKT_PINS_SET        5
+#define DOG_PKT_PINS            6
+enum {
+    DOG_PINS_CURRENT = 0,   // answer to PINS_GET
+    DOG_PINS_SAVED,
+    DOG_PINS_BAD_GPIO,      // flash / PSRAM / USB / boot / mic pin, or no such GPIO
+    DOG_PINS_SAME,          // TRIG and ECHO on one pin
+    DOG_PINS_USED_SERVO,
+    DOG_PINS_USED_AUDIO,
+    DOG_PINS_NVS_FAIL,
+};
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','D'
+    uint8_t type;       // DOG_PKT_PINS*
+    uint8_t seq;
+    uint8_t trig;
+    uint8_t echo;
+    uint8_t result;     // PINS: DOG_PINS_*
+} dog_pins_packet_t;
+
 typedef struct {
     uint8_t channel;
     uint8_t car_mac[6];

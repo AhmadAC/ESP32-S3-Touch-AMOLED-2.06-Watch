@@ -22,12 +22,17 @@ enum { DOG_SENS_TRIP_ACT = 0, DOG_SENS_TRIP_AUD, DOG_SENS_CLEAR_ACT, DOG_SENS_CL
 
 enum { DOG_GYRO_OFF = 0, DOG_GYRO_CALIB, DOG_GYRO_RUN, DOG_GYRO_MISSING };
 
+// state of the sensor GPIO pins page
+enum { DOG_PINSTAT_LOADING = 0, DOG_PINSTAT_READY, DOG_PINSTAT_SAVING, DOG_PINSTAT_SAVED,
+       DOG_PINSTAT_BAD_GPIO, DOG_PINSTAT_SAME, DOG_PINSTAT_USED_SERVO, DOG_PINSTAT_USED_AUDIO,
+       DOG_PINSTAT_NVS_FAIL, DOG_PINSTAT_NO_ANSWER };
+
 // Snapshot of everything the screen shows. Filled by app_dog_get_view().
 typedef struct {
     bool    link_ok;        // ESP-NOW started
     bool    linked;         // the dog answers
     bool    gyro_on;
-    bool    steer_yaw;      // gyro steers by yaw instead of roll
+    uint8_t axis;           // gyro steering axis: 0 roll, 1 pitch, 2 yaw
     bool    tripped;        // the watch-side obstacle logic is in the "tripped" state
     uint8_t chan;           // Wi-Fi channel of the radio
     uint8_t dist;           // cm, 255 = unknown
@@ -38,6 +43,9 @@ typedef struct {
     int8_t  g_pitch, g_steer;
     uint8_t th;             // safety halt threshold, cm
     uint8_t trip_act, trip_aud, clear_act, clear_aud;
+    bool    pins_known;     // pin_trig / pin_echo were reported by the dog
+    uint8_t pin_trig, pin_echo;
+    int     pins_state;     // DOG_PINSTAT_*
 } dog_view_t;
 
 // ---------------------------------------------------------------- app_dog.c
@@ -51,11 +59,15 @@ void app_dog_stop(void);                      // STOP: stops walking and ends gy
 void app_dog_set_speed(uint8_t pct);          // 20..100
 void app_dog_gyro_toggle(void);
 void app_dog_gyro_zero(void);
-void app_dog_gyro_axis_toggle(void);          // steer by roll <-> yaw
+void app_dog_gyro_axis_toggle(void);          // steering axis: roll -> pitch -> yaw
 
 void app_dog_sensor_set_threshold(uint8_t cm);  // takes effect at once, not saved yet
 void app_dog_sensor_save(void);                 // write the sensor settings to flash
 void app_dog_sensor_cycle(int which);           // DOG_SENS_*: next option, saved
+
+void app_dog_pins_open(void);                   // stops the dog and asks it for its sensor pins
+void app_dog_pins_close(void);
+bool app_dog_pins_save(uint8_t trig, uint8_t echo);   // false: not linked or a request is still running
 
 // ---------------------------------------------------------------- app_dog_ui.c
 // Builds the scrolling screen under the header of `root` (and the screen title). Call once per open.

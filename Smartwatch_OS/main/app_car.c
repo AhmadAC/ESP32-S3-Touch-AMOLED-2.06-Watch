@@ -7,11 +7,11 @@
 //   HOLD  mode (default): the car moves only while a button is held; letting go stops it.
 //   LATCH mode: FORWARD / BACKWARD keep driving, LEFT / RIGHT steer (tap again to centre), STOP stops.
 //   GYRO  mode: the watch's QMI8658 IMU drives the car. Tilt the watch forward / back (pitch) to drive
-//               forward / backward, and roll the wrist (default) or turn it (yaw) to steer.
+//               forward / backward, and roll the wrist to steer.
 //               * Switching GYRO on starts a ~1 s gyro calibration (hold the watch still); the pose you
 //                 are holding when it ends becomes the neutral "car stopped" pose.
 //               * ZERO re-centres the neutral pose at any time (needed now and then for yaw, which drifts).
-//               * Tap the readout line (right of SPEED) to switch the steering axis ROLL <-> YAW.
+//               * AXIS picks what steers: ROLL, PITCH (then roll drives forward / back) or YAW.
 //               * STOP, Back, an IMU read failure, or switching GYRO off all stop the car immediately.
 //               * Flip an axis with roll_sign / pitch_sign / yaw_sign = -1 in /sdcard/robot.cfg.
 //               * INVERT flips the direction of both gyro axes (tilt forward = reverse, roll left = steer right).
@@ -55,7 +55,8 @@ static bool s_latch = false;
 static volatile bool    s_gyro_on = false;     // user wants gyro control
 static volatile bool    s_zero_req = false;    // ZERO pressed
 static volatile bool    s_invert = false;      // INVERT: flip both gyro axes
-static volatile bool    s_steer_yaw = false;   // false: steer with roll, true: steer with yaw
+static volatile uint8_t s_gyro_axis = 0;       // what steers: 0 roll, 1 pitch, 2 yaw (kept until reboot)
+static const char *AXIS_NAMES[3] = { "ROLL", "PITCH", "YAW" };
 static volatile int     s_gyro_state = G_OFF;
 static volatile int8_t  s_g_pitch = 0, s_g_steer = 0;   // neutral-relative angles, for the readout
 
@@ -63,7 +64,7 @@ static volatile bool s_run = false;
 static TaskHandle_t s_task = NULL;
 static lv_timer_t *s_timer = NULL;
 static lv_obj_t *s_lights_btn, *s_lights_lbl, *s_mode_lbl, *s_speed_lbl;
-static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_read_lbl, *s_inv_btn, *s_inv_lbl;
+static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_read_lbl, *s_inv_btn, *s_inv_lbl, *s_axis_lbl;
 static bool s_link_ok = false;
 
 #define CAR_NVS_NS   "smartwatch"
@@ -186,7 +187,8 @@ static void invert_cb(lv_event_t *e) {
 
 static void axis_cb(lv_event_t *e) {
     (void)e;
-    s_steer_yaw = !s_steer_yaw;
+    s_gyro_axis = (uint8_t)((s_gyro_axis + 1) % 3);
+    lv_label_set_text(s_axis_lbl, AXIS_NAMES[s_gyro_axis]);
     if (s_gyro_on) { stop_all(); s_zero_req = true; } // new axis: re-centre so the car does not lurch
 }
 
@@ -269,8 +271,12 @@ static void car_task(void *arg) {
                         s_zero_req = false; zero_pending = false;
                     }
                     float inv = s_invert ? -1.0f : 1.0f;                // INVERT button: flip both axes
-                    float p  = (pitch - pitch0) * cfg->pitch_sign * inv;
-                    float st = (s_steer_yaw ? (yaw - yaw0) * cfg->yaw_sign : (roll - roll0) * cfg->roll_sign) * inv;
+                    float r  = (roll  - roll0)  * cfg->roll_sign * inv;
+                    float pt = (pitch - pitch0) * cfg->pitch_sign * inv;
+                    float yw = (yaw   - yaw0)   * cfg->yaw_sign * inv;
+                    uint8_t ax = s_gyro_axis;                       // AXIS button: what steers
+                    float p  = (ax == 1) ? r : pt;                  // PITCH steers -> roll drives
+                    float st = (ax == 0) ? r : (ax == 1 ? pt : yw);
                     s_g_pitch = clamp_deg(p);
                     s_g_steer = clamp_deg(st);
                     int sp = s_speed;
@@ -313,19 +319,20 @@ static void car_task(void *arg) {
 static void ui_timer_cb(lv_timer_t *t) {
     (void)t;
     bool on = s_gyro_on;
-    lv_label_set_text(s_gyro_lbl, on ? "GYRO: ON" : "GYRO: OFF");
+    lv_label_set_text(s_gyro_lbl, on ? "GYRO ON" : "GYRO OFF");
     lv_obj_set_style_bg_color(s_gyro_btn, on ? lv_color_hex(0x2E7D32) : lv_color_hex(0x2A3342), 0);
     bool inv = s_invert;
-    lv_label_set_text(s_inv_lbl, inv ? "INVERT: ON" : "INVERT: OFF");
+    lv_label_set_text(s_inv_lbl, inv ? "INV ON" : "INV OFF");
     lv_obj_set_style_bg_color(s_inv_btn, inv ? lv_color_hex(0xEF6C00) : lv_color_hex(0x2A3342), 0);
 
-    const char *axis = s_steer_yaw ? "Yaw" : "Roll";
+    const char *axis = AXIS_NAMES[s_gyro_axis];
+    const char *drive = (s_gyro_axis == 1) ? "ROLL" : "PITCH";
     if (!s_link_ok) { lv_label_set_text(s_read_lbl, "RADIO ERROR"); return; }
     switch (s_gyro_state) {
         case G_CALIB:   lv_label_set_text(s_read_lbl, "Hold still... calibrating"); break;
-        case G_RUN:     lv_label_set_text_fmt(s_read_lbl, "Pitch %+d  %s %+d", s_g_pitch, axis, s_g_steer); break;
+        case G_RUN:     lv_label_set_text_fmt(s_read_lbl, "Drive %s %+d  Steer %s %+d", drive, s_g_pitch, axis, s_g_steer); break;
         case G_MISSING: lv_label_set_text(s_read_lbl, "IMU (QMI8658) not found"); break;
-        default:        lv_label_set_text_fmt(s_read_lbl, "Steer by %s (tap)", axis); break;
+        default:        lv_label_set_text_fmt(s_read_lbl, "Steer by %s", axis); break;
     }
 }
 
@@ -373,7 +380,7 @@ void apps_open_car(lv_event_t *e) {
     s_speed = robot_cfg()->speed;
     s_latch = false;
     s_lights = 0;
-    s_gyro_on = false; s_zero_req = false; s_steer_yaw = false; s_gyro_state = G_OFF;
+    s_gyro_on = false; s_zero_req = false; s_gyro_state = G_OFF;
     invert_load();
     s_g_pitch = s_g_steer = 0;
     stop_all();
@@ -391,17 +398,14 @@ void apps_open_car(lv_event_t *e) {
     lv_obj_set_style_text_color(s_speed_lbl, lv_color_hex(0x9AA5B8), 0);
     lv_obj_set_pos(s_speed_lbl, 20, 312);
 
-    // gyro readout (tap = switch the steering axis ROLL <-> YAW)
+    // gyro readout
     s_read_lbl = lv_label_create(root);
-    lv_label_set_text(s_read_lbl, "Steer by Roll (tap)");
+    lv_label_set_text(s_read_lbl, "Steer by ROLL");
     lv_obj_set_style_text_font(s_read_lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_read_lbl, lv_color_hex(0x7DD3FC), 0);
     lv_obj_set_width(s_read_lbl, 240);
     lv_obj_set_style_text_align(s_read_lbl, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_pos(s_read_lbl, 150, 312);
-    lv_obj_add_flag(s_read_lbl, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(s_read_lbl, 14);
-    lv_obj_add_event_cb(s_read_lbl, axis_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *sl = lv_slider_create(root);
     lv_obj_set_pos(sl, 24, 342);
@@ -424,15 +428,19 @@ void apps_open_car(lv_event_t *e) {
     lv_label_set_text(s_mode_lbl, "MODE: HOLD");
     lv_obj_add_event_cb(mb, mode_cb, LV_EVENT_CLICKED, NULL);
 
-    s_gyro_btn = apps_button(root, 15, 438, 118, 56, lv_color_hex(0x2A3342), "GYRO: OFF", &lv_font_montserrat_14);
+    s_gyro_btn = apps_button(root, 15, 438, 90, 56, lv_color_hex(0x2A3342), "GYRO OFF", &lv_font_montserrat_14);
     s_gyro_lbl = lv_obj_get_child(s_gyro_btn, 0);
     lv_obj_add_event_cb(s_gyro_btn, gyro_cb, LV_EVENT_CLICKED, NULL);
 
-    s_inv_btn = apps_button(root, 143, 438, 124, 56, lv_color_hex(0x2A3342), "INVERT: OFF", &lv_font_montserrat_14);
+    lv_obj_t *ab = apps_button(root, 111, 438, 84, 56, lv_color_hex(0x2A3342), AXIS_NAMES[s_gyro_axis], &lv_font_montserrat_14);
+    s_axis_lbl = lv_obj_get_child(ab, 0);
+    lv_obj_add_event_cb(ab, axis_cb, LV_EVENT_CLICKED, NULL);
+
+    s_inv_btn = apps_button(root, 201, 438, 98, 56, lv_color_hex(0x2A3342), "INV OFF", &lv_font_montserrat_14);
     s_inv_lbl = lv_obj_get_child(s_inv_btn, 0);
     lv_obj_add_event_cb(s_inv_btn, invert_cb, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *zb = apps_button(root, 277, 438, 118, 56, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_14);
+    lv_obj_t *zb = apps_button(root, 305, 438, 90, 56, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_14);
     lv_obj_add_event_cb(zb, zero_cb, LV_EVENT_CLICKED, NULL);
 
     s_run = s_link_ok;

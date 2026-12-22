@@ -7,8 +7,11 @@
 //     TRICKS   four waves, relax
 //     SOUND    bark, beep, volume - / +
 //     SENSOR   obstacle sensor on / off, live distance, safety halt threshold, tripped / cleared action and audio
+//     SENSOR GPIO PINS  button in the SENSOR section: second page to read / change the dog's ultrasonic TRIG and ECHO
+//              pins. SAVE TO DOG stores them in the dog's flash (NVS). BOOT or Back returns to the main page.
 //     GYRO     speed slider, GYRO on / off, ZERO. GYRO: tilt the watch forward / back to walk forward / back and roll
-//              (or yaw: tap the readout line) to steer; hold the watch still for ~1 s while it calibrates.
+//              to steer; hold the watch still for ~1 s while it calibrates. The AXIS button picks what steers:
+//              ROLL, PITCH (then roll walks forward / back) or YAW.
 //   BOOT button, single click: scroll to the next section (routed here by hardware_button.c).
 //
 // Obstacle sensor. Like the web app, the watch does the thinking: the dog reports its ultrasonic distance and whether the
@@ -22,13 +25,17 @@
 // Link: no pairing and no router. The app broadcasts DISCOVER while it hops over the Wi-Fi channels (6, 1, 11, then the
 // rest; the dog's own access point is on channel 6) until the dog answers with a STATUS packet. Header: SEARCH CH n,
 // then LINKED CH n and the distance the dog's ultrasonic sensor measures. If the dog is silent for 2.5 s it searches again.
-// Control packets go out 20 times a second; the dog stops by itself when they stop (0.5 s).
+// Control packets go out 20 times a second while moving, 5 while standing; the dog
+// stops by itself when they stop (0.6 s). Battery: the screen dims after 15 s without a touch, and the app closes after
+// 5 minutes without one (unless the dog is walking or gyro mode is on).
 //
 // Optional /sdcard/robot.cfg keys used here: dog_mac (aim at one dog; normally leave out), speed (starting speed),
 // roll_sign / pitch_sign / yaw_sign (flip a gyro axis). Packets: dog_packet_t in robot_link.h.
 #include "app_dog.h"
 #include "app_dog_internal.h"
 #include "apps_hub.h"
+#include "display_brightness.h"
+#include "hardware_button.h"
 #include "robot_link.h"
 #include "qmi8658.h"
 #include "nvs.h"
@@ -60,9 +67,22 @@ static const char *TAG = "APP_DOG";
 #define GESTURE_HOLD_MS      350     // a gesture is repeated in the control packets for this long (the radio is lossy)
 #define UI_TICK_MS           60      // BOOT click latency; the labels refresh every 3rd tick
 
+// ---- battery ----
+#define CTRL_FAST_US         50000    // control packets while walking / gyro / gesture: 20 per second
+#define CTRL_IDLE_US         200000   // standing still: 5 per second (keeps the link, the dog allows gaps up to 1 s)
+#define CTRL_FAST_HOLD_US    1000000  // stay fast this long after the last movement so the STOP surely arrives
+#define DIM_AFTER_MS         15000    // no touch for this long: dim the screen
+#define DIM_PCT              8        // dimmed brightness, percent
+#define CLOSE_AFTER_MS       300000   // no touch for 5 min, not walking, gyro off: close the app (radio off)
+
 // ---- obstacle sensor ----
 #define SENSOR_CLEAR_READINGS 2      // readings at or above the threshold in a row before "cleared" fires
 #define NVS_NS               "dogapp"
+
+// ---- sensor pins page ----
+#define PINS_RESEND_US       300000  // the radio is lossy: repeat a request this often ...
+#define PINS_MAX_TRIES       8       // ... and give up after this many
+#define PINS_RELOAD_US       2000000 // pins still unknown after giving up: ask again after this long
 
 static const uint8_t HOP_ORDER[13] = { 6, 1, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13 };
 
@@ -78,7 +98,7 @@ static volatile uint8_t s_speed = 70;
 
 static volatile bool    s_gyro_on = false;
 static volatile bool    s_zero_req = false;
-static volatile bool    s_steer_yaw = false;
+static volatile uint8_t s_gyro_axis = 0;         // what steers: 0 roll, 1 pitch, 2 yaw (kept until reboot)
 static volatile int     s_gyro_state = G_OFF;
 static volatile int8_t  s_g_pitch = 0, s_g_steer = 0;
 
@@ -107,6 +127,19 @@ static volatile uint8_t s_dog_vol = 255;        // 0..100, 255 = unknown
 static volatile uint8_t s_dog_flags = 0;
 static uint8_t s_last_chan = 6;                 // survives closing the app: the next search starts here
 
+// ---- sensor pins (all guarded by s_rx_lock) ----
+static bool    s_pins_page = false;          // page is on screen
+static bool    s_pins_known = false;
+static uint8_t s_pins_trig = 0, s_pins_echo = 0;            // what the dog uses
+static uint8_t s_pins_want_trig = 0, s_pins_want_echo = 0;  // what SAVE asked for
+static uint8_t s_pins_req = 0;               // DOG_PKT_PINS_GET / _SET being sent, 0 = none
+static uint8_t s_pins_req_seq = 0;
+static int     s_pins_tries = 0;
+static int     s_pins_state = DOG_PINSTAT_LOADING;
+static dog_pins_packet_t s_pins_rx;
+static uint8_t s_pins_rx_mac[6];
+static bool    s_pins_rx_new = false;
+
 static portMUX_TYPE s_rx_lock = portMUX_INITIALIZER_UNLOCKED;
 static dog_packet_t s_rx_pkt;
 static uint8_t s_rx_mac[6];
@@ -118,6 +151,8 @@ static volatile bool s_section_req = false;     // BOOT click, consumed by the U
 static bool s_link_ok = false;                  // ESP-NOW started
 static TaskHandle_t s_task = NULL;
 static lv_timer_t *s_timer = NULL;
+
+static bool s_dimmed = false;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -189,18 +224,14 @@ static void gesture_dispatch(void) {
     s_gesture = id;
     s_gesture_until_ms = now_ms() + GESTURE_HOLD_MS;
     s_gseq = (uint8_t)(s_gseq + 1);                   // last: the dog runs the gesture when it sees a new counter
-    ESP_LOGI(TAG, "[DBG] TX gesture %u (gseq %u)", (unsigned)id, (unsigned)s_gseq);
 }
 
 bool app_dog_send_gesture(uint8_t id) {
     if (id == DOG_G_NONE || id >= DOG_G_COUNT) return false;
     if (!s_open || !s_linked) {
-        ESP_LOGW(TAG, "[DBG] gesture %u NOT sent: open=%d linked=%d", (unsigned)id, (int)s_open, (int)s_linked);
         return false;
     }
-    bool ok = gq_push(id);
-    ESP_LOGI(TAG, "[DBG] gesture %u %s", (unsigned)id, ok ? "queued" : "NOT queued (queue full)");
-    return ok;
+    return gq_push(id);
 }
 
 // ---------------------------------------------------------------- settings stored in flash
@@ -315,15 +346,111 @@ void app_dog_gyro_zero(void) {
 }
 
 void app_dog_gyro_axis_toggle(void) {
-    s_steer_yaw = !s_steer_yaw;
+    s_gyro_axis = (uint8_t)((s_gyro_axis + 1) % 3);
     if (s_gyro_on) { stop_all(); s_zero_req = true; } // new axis: re-centre so the dog does not lurch
 }
 
+// call with s_rx_lock held
+static void pins_start_request(uint8_t type) {
+    s_pins_req = type;
+    s_pins_req_seq++;                        // late answers to an older request are ignored
+    s_pins_tries = 0;
+    s_pins_rx_new = false;
+}
+
+void app_dog_pins_open(void) {
+    app_dog_stop();                          // no walking while the sensor is being re-wired
+    portENTER_CRITICAL(&s_rx_lock);
+    s_pins_page = true;
+    s_pins_known = false;
+    s_pins_state = DOG_PINSTAT_LOADING;
+    pins_start_request(DOG_PKT_PINS_GET);
+    portEXIT_CRITICAL(&s_rx_lock);
+}
+
+void app_dog_pins_close(void) {
+    portENTER_CRITICAL(&s_rx_lock);
+    s_pins_page = false;
+    if (s_pins_req == DOG_PKT_PINS_GET) s_pins_req = 0;     // a running SAVE is allowed to finish
+    portEXIT_CRITICAL(&s_rx_lock);
+}
+
+bool app_dog_pins_save(uint8_t trig, uint8_t echo) {
+    if (!s_open || !s_linked) return false;
+    bool ok = false;
+    portENTER_CRITICAL(&s_rx_lock);
+    if (s_pins_known && s_pins_req == 0) {
+        s_pins_want_trig = trig;
+        s_pins_want_echo = echo;
+        s_pins_state = DOG_PINSTAT_SAVING;
+        pins_start_request(DOG_PKT_PINS_SET);
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_rx_lock);
+    return ok;
+}
+
+// tx task: handle the dog's answer, (re)send the pending request
+static void pins_service(int64_t now, bool linked, const uint8_t *dog_mac) {
+    static int64_t last_send = 0;
+    dog_pins_packet_t p = { .magic = { 'W', 'D' } };
+    bool send = false;
+
+    portENTER_CRITICAL(&s_rx_lock);
+    if (s_pins_rx_new) {
+        s_pins_rx_new = false;
+        if (linked && s_pins_req && s_pins_rx.seq == s_pins_req_seq && memcmp(s_pins_rx_mac, dog_mac, 6) == 0) {
+            s_pins_trig = s_pins_rx.trig;
+            s_pins_echo = s_pins_rx.echo;
+            s_pins_known = true;
+            switch (s_pins_rx.result) {
+                case DOG_PINS_CURRENT:    s_pins_state = DOG_PINSTAT_READY;      break;
+                case DOG_PINS_SAVED:      s_pins_state = DOG_PINSTAT_SAVED;      break;
+                case DOG_PINS_BAD_GPIO:   s_pins_state = DOG_PINSTAT_BAD_GPIO;   break;
+                case DOG_PINS_SAME:       s_pins_state = DOG_PINSTAT_SAME;       break;
+                case DOG_PINS_USED_SERVO: s_pins_state = DOG_PINSTAT_USED_SERVO; break;
+                case DOG_PINS_USED_AUDIO: s_pins_state = DOG_PINSTAT_USED_AUDIO; break;
+                default:                  s_pins_state = DOG_PINSTAT_NVS_FAIL;   break;
+            }
+            s_pins_req = 0;
+        }
+    }
+    if (s_pins_req == DOG_PKT_PINS_SET && !linked) {        // never send a stale SAVE after a reconnect
+        s_pins_req = 0;
+        s_pins_state = DOG_PINSTAT_NO_ANSWER;
+    }
+    if (s_pins_req && linked && (s_pins_tries == 0 || now - last_send >= PINS_RESEND_US)) {
+        if (s_pins_tries >= PINS_MAX_TRIES) {
+            s_pins_req = 0;
+            s_pins_state = DOG_PINSTAT_NO_ANSWER;
+        } else {
+            s_pins_tries++;
+            p.type = s_pins_req;
+            p.seq = s_pins_req_seq;
+            p.trig = s_pins_want_trig;
+            p.echo = s_pins_want_echo;
+            send = true;
+        }
+        last_send = now;
+    } else if (!s_pins_req && linked && s_pins_page && !s_pins_known && now - last_send >= PINS_RELOAD_US) {
+        pins_start_request(DOG_PKT_PINS_GET);
+    }
+    portEXIT_CRITICAL(&s_rx_lock);
+
+    if (send) robot_link_send(&p, sizeof(p));
+}
+
 void app_dog_get_view(dog_view_t *v) {
+    portENTER_CRITICAL(&s_rx_lock);
+    v->pins_known = s_pins_known;
+    v->pin_trig   = s_pins_trig;
+    v->pin_echo   = s_pins_echo;
+    v->pins_state = s_pins_state;
+    portEXIT_CRITICAL(&s_rx_lock);
     v->link_ok    = s_link_ok;
     v->linked     = s_linked;
     v->gyro_on    = s_gyro_on;
-    v->steer_yaw  = s_steer_yaw;
+    v->axis       = s_gyro_axis;
     v->tripped    = s_tripped;
     v->chan       = s_chan;
     v->dist       = s_dog_dist;
@@ -342,8 +469,16 @@ void app_dog_get_view(dog_view_t *v) {
 
 // ---------------------------------------------------------------- radio
 static void on_rx(const uint8_t *mac, const uint8_t *data, int len) {
-    if (len != (int)sizeof(dog_packet_t) || data[0] != 'W' || data[1] != 'D') return;
-    if (data[2] != DOG_PKT_STATUS) return;
+    if (len < 3 || data[0] != 'W' || data[1] != 'D') return;
+    if (len == (int)sizeof(dog_pins_packet_t) && data[2] == DOG_PKT_PINS) {
+        portENTER_CRITICAL(&s_rx_lock);
+        memcpy(&s_pins_rx, data, sizeof(s_pins_rx));
+        memcpy(s_pins_rx_mac, mac, 6);
+        s_pins_rx_new = true;
+        portEXIT_CRITICAL(&s_rx_lock);
+        return;
+    }
+    if (len != (int)sizeof(dog_packet_t) || data[2] != DOG_PKT_STATUS) return;
     portENTER_CRITICAL(&s_rx_lock);
     memcpy(&s_rx_pkt, data, sizeof(s_rx_pkt));
     memcpy(s_rx_mac, mac, 6);
@@ -370,7 +505,7 @@ static void send_ctrl(uint8_t seq, int8_t thr, int8_t steer, uint8_t cmd, uint8_
 static void dog_task(void *arg) {
     (void)arg;
     uint8_t seq = 0;
-    unsigned tick = 0;
+    int64_t last_tx = 0, last_active = 0;
     bool imu_ready = false, zero_pending = false, first = true;
     int calib_left = 0, fails = 0;
     float gbias[3] = {0, 0, 0};
@@ -384,10 +519,6 @@ static void dog_task(void *arg) {
     int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time();
     bool tripped = false;                               // obstacle logic state
     int clear_cnt = 0;
-    unsigned dbg_rx = 0;                                // [DBG] STATUS packets in the last second
-    int64_t dbg_last = now_ms() * 1000LL;
-    int dbg_flags = -1;                                 // [DBG] last flags seen, to print changes at once
-    ESP_LOGI(TAG, "[DBG] dog task started");
     robot_link_set_channel(HOP_ORDER[hop_i]);
     s_chan = robot_link_channel();
 
@@ -414,14 +545,6 @@ static void dog_task(void *arg) {
                 s_dog_vol = rp.vol;
                 s_dog_flags = rp.flags;
                 fresh = true; f_dist = rp.dist; f_flags = rp.flags;
-                dbg_rx++;
-                if ((int)rp.flags != dbg_flags) {
-                    ESP_LOGI(TAG, "[DBG] STATUS flags changed: 0x%02x -> 0x%02x (sensor armed=%d, obstacle lock=%d) dist=%u cm",
-                             (unsigned)(dbg_flags < 0 ? 0 : dbg_flags), (unsigned)rp.flags,
-                             (int)((rp.flags & DOG_FLAG_SENSOR_ARMED) != 0), (int)((rp.flags & DOG_FLAG_SAFETY_LOCK) != 0),
-                             (unsigned)rp.dist);
-                    dbg_flags = rp.flags;
-                }
             }
         }
 
@@ -510,8 +633,12 @@ static void dog_task(void *arg) {
                         roll0 = roll; pitch0 = pitch; yaw0 = yaw;
                         s_zero_req = false; zero_pending = false;
                     }
-                    float p  = (pitch - pitch0) * cfg->pitch_sign;
-                    float st = s_steer_yaw ? (yaw - yaw0) * cfg->yaw_sign : (roll - roll0) * cfg->roll_sign;
+                    float r  = (roll  - roll0)  * cfg->roll_sign;
+                    float pt = (pitch - pitch0) * cfg->pitch_sign;
+                    float yw = (yaw   - yaw0)   * cfg->yaw_sign;
+                    uint8_t ax = s_gyro_axis;                       // AXIS button: what steers
+                    float p  = (ax == 1) ? r : pt;                  // PITCH steers -> roll drives
+                    float st = (ax == 0) ? r : (ax == 1 ? pt : yw);
                     s_g_pitch = clamp_deg(p);
                     s_g_steer = clamp_deg(st);
                     int sp = s_speed;
@@ -533,7 +660,7 @@ static void dog_task(void *arg) {
         }
 
         // 3b) run the obstacle action after the gyro block so it wins over the gyro in this loop
-        if (sens_ev != 0) {
+        if (sens_ev != 0 && !s_pins_page) {         // no watch-side actions while the pins are being changed
             bool trip = (sens_ev > 0);
             if (sensor_takes_over(trip) && s_gyro_on) {
                 s_gyro_on = false;                      // end gyro mode, otherwise it walks the dog on next loop
@@ -554,23 +681,18 @@ static void dog_task(void *arg) {
             }
         } else {
             gesture_dispatch();
-            if ((tick & 1) == 0) {
-                uint8_t g = ((int32_t)(s_gesture_until_ms - now_ms()) > 0) ? s_gesture : DOG_G_NONE;
+            uint8_t g = ((int32_t)(s_gesture_until_ms - now_ms()) > 0) ? s_gesture : DOG_G_NONE;
+            if (s_thr || s_steer || s_gyro_on || g != DOG_G_NONE) last_active = now;
+            int64_t period = (now - last_active < CTRL_FAST_HOLD_US) ? CTRL_FAST_US : CTRL_IDLE_US;
+            if (now - last_tx >= period - 5000) {       // 5 ms slack for scheduler jitter
                 send_ctrl(seq++, s_thr, s_steer, s_cmd, g);
+                last_tx = now;
             }
         }
-        tick++;
+        pins_service(now, linked, dog_mac);
         s_chan = robot_link_channel();
-        if (now - dbg_last >= 1000000) {
-            dbg_last = now;
-            ESP_LOGI(TAG, "[DBG] %s ch=%d rx/s=%u dist=%u cm (255=no echo) flags=0x%02x armed=%d lock=%d vol=%u | watch: thresh=%u tripped=%d trip_act=%d trip_aud=%d | gyro=%d speed=%d queued=%u",
-                     linked ? "LINKED" : "SEARCHING", (int)robot_link_channel(), dbg_rx, (unsigned)s_dog_dist, (unsigned)s_dog_flags,
-                     (int)((s_dog_flags & DOG_FLAG_SENSOR_ARMED) != 0), (int)((s_dog_flags & DOG_FLAG_SAFETY_LOCK) != 0),
-                     (unsigned)s_dog_vol, (unsigned)s_cfg.thresh, (int)tripped, (int)s_cfg.trip_act, (int)s_cfg.trip_aud,
-                     (int)s_gyro_on, (int)s_speed, (unsigned)s_gq_cnt);
-            dbg_rx = 0;
-        }
-        vTaskDelay(pdMS_TO_TICKS(25));
+        bool busy = s_gyro_on || imu_ready || now - last_active < CTRL_FAST_HOLD_US;
+        vTaskDelay(pdMS_TO_TICKS(busy ? 25 : 50));
     }
     if (imu_ready) qmi8658_deinit();
     s_gyro_state = G_OFF;
@@ -587,23 +709,46 @@ static void dog_task(void *arg) {
 }
 
 // ---------------------------------------------------------------- app
+// Dims the screen when it is not being touched and closes the app when it is forgotten. True = the app was closed.
+static bool power_manage(void) {
+    uint32_t idle = lv_display_get_inactive_time(lv_display_get_default());
+    if (!is_screen_on) {
+        s_dimmed = false;                             // switching the screen on restores the brightness
+    } else {
+        bool dim = idle >= DIM_AFTER_MS && brightness_get() > DIM_PCT;
+        if (dim != s_dimmed) {
+            brightness_preview(dim ? DIM_PCT : brightness_get());   // does not change the saved level
+            s_dimmed = dim;
+        }
+    }
+    if (idle >= CLOSE_AFTER_MS && !s_gyro_on && s_thr == 0 && s_steer == 0) {
+        ESP_LOGI(TAG, "idle: closing the Dog app to save the battery");
+        apps_close();                                 // sends STOP, switches the radio off
+        return true;
+    }
+    return false;
+}
+
 static void ui_timer_cb(lv_timer_t *t) {
     (void)t;
     static unsigned div = 0;
     if (s_section_req) {
         s_section_req = false;
+        lv_display_trigger_activity(lv_display_get_default());     // BOOT counts as use
         app_dog_ui_next_section();
     }
+    if (power_manage()) return;
     app_dog_ui_tick();
     if ((div++ % 3) != 0) return;
     app_dog_ui_refresh();
 }
 
 static void on_close(void) {
-    ESP_LOGI(TAG, "[DBG] Dog app closed");
     s_open = false;
     s_gyro_on = false;
     stop_all();
+    if (s_dimmed && is_screen_on) brightness_preview(brightness_get());
+    s_dimmed = false;
     s_run = false;
     for (int i = 0; i < 40 && s_task != NULL; i++) vTaskDelay(pdMS_TO_TICKS(10));
     robot_link_close();
@@ -627,16 +772,17 @@ void apps_open_dog(lv_event_t *e) {
     s_link_ok = (robot_link_open(ROBOT_DOG) == ESP_OK);
     if (!s_link_ok) ESP_LOGE(TAG, "ESP-NOW could not start");
     s_speed = robot_cfg()->speed;
-    s_gyro_on = false; s_zero_req = false; s_steer_yaw = false; s_gyro_state = G_OFF;
+    s_gyro_on = false; s_zero_req = false; s_gyro_state = G_OFF;
     s_g_pitch = s_g_steer = 0;
     gq_clear();
     s_gesture = DOG_G_NONE; s_gesture_until_ms = now_ms(); s_gseq = 0;
     s_linked = false; s_dog_dist = 255; s_dog_vol = 255; s_dog_flags = 0; s_tripped = false;
     s_section_req = false;
+    s_dimmed = false;
+    lv_display_trigger_activity(lv_display_get_default());
+    s_pins_page = false; s_pins_known = false; s_pins_req = 0; s_pins_rx_new = false;
+    s_pins_state = DOG_PINSTAT_LOADING;
     cfg_load();
-    ESP_LOGI(TAG, "[DBG] Dog app opened: radio %s, sensor settings: thresh=%u cm, trip_act=%d trip_aud=%d clear_act=%d clear_aud=%d",
-             s_link_ok ? "OK" : "FAILED", (unsigned)s_cfg.thresh, (int)s_cfg.trip_act, (int)s_cfg.trip_aud,
-             (int)s_cfg.clear_act, (int)s_cfg.clear_aud);
     stop_all();
     if (s_link_ok) robot_link_set_rx_cb(on_rx);
 

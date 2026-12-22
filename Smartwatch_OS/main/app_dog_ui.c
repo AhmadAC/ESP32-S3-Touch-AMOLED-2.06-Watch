@@ -5,7 +5,8 @@
 //   TRICKS  four waves, Relax
 //   SOUND   Bark, Test Beep, Vol - / Vol +
 //   SENSOR  ENABLED / DISABLED, live distance, safety halt threshold, tripped / cleared action and audio (tap to change)
-//   GYRO    speed slider, GYRO on / off, ZERO
+//   GYRO    speed slider, GYRO on / off, AXIS (ROLL / PITCH / YAW), ZERO
+// The SENSOR GPIO PINS button (SENSOR section) opens a second page on top: TRIG / ECHO - and +, SAVE TO DOG, Back.
 // The BOOT button jumps to the next section (app_dog_ui_next_section). All state lives in app_dog.c; this file only
 // builds widgets and shows a dog_view_t snapshot. To add a gesture button, add a line to MOTION[] or TRICKS[].
 #include "app_dog_internal.h"
@@ -82,7 +83,18 @@ static uint32_t c_sens_bg, c_dist, c_tag, c_gyro_bg;      // last colours set, s
 static lv_obj_t *s_vol_lbl;
 static lv_obj_t *s_sens_btn, *s_sens_btn_lbl, *s_dist_lbl, *s_tag_lbl, *s_th_lbl, *s_th_slider;
 static lv_obj_t *s_cfg_lbl[4];
-static lv_obj_t *s_speed_lbl, *s_read_lbl, *s_gyro_btn, *s_gyro_lbl;
+static lv_obj_t *s_speed_lbl, *s_read_lbl, *s_gyro_btn, *s_gyro_lbl, *s_axis_lbl;
+static const char *AXIS_NAMES[3] = { "ROLL", "PITCH", "YAW" };
+
+// ---- sensor pins page (NULL while closed) ----
+static lv_obj_t *s_root_obj = NULL;
+static lv_obj_t *s_pins_page = NULL, *s_pins_cur_lbl, *s_pins_trig_lbl, *s_pins_echo_lbl, *s_pins_msg_lbl;
+static uint8_t s_edit_trig = 0, s_edit_echo = 0;     // 0 = not loaded yet
+
+// GPIOs the dog accepts (ESP32-S3 N8R8). Must match pin_usable() in the dog's dog_espnow.cpp.
+static const uint8_t SENSOR_GPIOS[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+                                        21, 38, 39, 40, 43, 44, 47, 48 };
+#define N_GPIOS ((int)sizeof(SENSOR_GPIOS))
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -179,6 +191,129 @@ static void gyro_cb(lv_event_t *e)  { (void)e; app_dog_gyro_toggle(); app_dog_ui
 static void zero_cb(lv_event_t *e)  { (void)e; app_dog_gyro_zero(); }
 static void axis_cb(lv_event_t *e)  { (void)e; app_dog_gyro_axis_toggle(); app_dog_ui_refresh(); }
 
+// ---------------------------------------------------------------- sensor pins page
+static uint8_t step_gpio(uint8_t cur, int dir) {
+    if (dir > 0) {
+        for (int i = 0; i < N_GPIOS; i++) if (SENSOR_GPIOS[i] > cur) return SENSOR_GPIOS[i];
+        return SENSOR_GPIOS[0];
+    }
+    for (int i = N_GPIOS - 1; i >= 0; i--) if (SENSOR_GPIOS[i] < cur) return SENSOR_GPIOS[i];
+    return SENSOR_GPIOS[N_GPIOS - 1];
+}
+
+static void pins_refresh(const dog_view_t *v) {
+    if (!s_pins_page) return;
+    char buf[64];
+    if (v->pins_known && s_edit_trig == 0) { s_edit_trig = v->pin_trig; s_edit_echo = v->pin_echo; }
+
+    if (v->pins_known) snprintf(buf, sizeof(buf), "Dog uses: TRIG %d   ECHO %d", (int)v->pin_trig, (int)v->pin_echo);
+    else snprintf(buf, sizeof(buf), "Dog uses: --");
+    set_txt(s_pins_cur_lbl, buf);
+
+    if (s_edit_trig) snprintf(buf, sizeof(buf), "%d", (int)s_edit_trig); else snprintf(buf, sizeof(buf), "--");
+    set_txt(s_pins_trig_lbl, buf);
+    if (s_edit_echo) snprintf(buf, sizeof(buf), "%d", (int)s_edit_echo); else snprintf(buf, sizeof(buf), "--");
+    set_txt(s_pins_echo_lbl, buf);
+
+    const char *msg;
+    bool changed = v->pins_known && (s_edit_trig != v->pin_trig || s_edit_echo != v->pin_echo);
+    if (!v->linked) msg = "Searching for the dog...";
+    else switch (v->pins_state) {
+        case DOG_PINSTAT_LOADING:    msg = "Reading pins from the dog..."; break;
+        case DOG_PINSTAT_SAVING:     msg = "Saving..."; break;
+        case DOG_PINSTAT_SAVED:      msg = changed ? "Not saved yet" : "Saved in the dog's NVS"; break;
+        case DOG_PINSTAT_BAD_GPIO:   msg = "Refused: GPIO not usable"; break;
+        case DOG_PINSTAT_SAME:       msg = "Refused: TRIG and ECHO are the same"; break;
+        case DOG_PINSTAT_USED_SERVO: msg = "Refused: pin used by a servo"; break;
+        case DOG_PINSTAT_USED_AUDIO: msg = "Refused: pin used by the speaker"; break;
+        case DOG_PINSTAT_NVS_FAIL:   msg = "Dog could not write its NVS"; break;
+        case DOG_PINSTAT_NO_ANSWER:  msg = "No answer. Is the dog firmware updated?"; break;
+        default:                     msg = changed ? "Not saved yet" : "Change a pin, then save"; break;
+    }
+    set_txt(s_pins_msg_lbl, msg);
+}
+
+static void pins_redraw(void) {
+    dog_view_t v;
+    app_dog_get_view(&v);
+    pins_refresh(&v);
+}
+
+// user data: +-1 = TRIG, +-2 = ECHO, sign = direction
+static void pins_step_cb(lv_event_t *e) {
+    int what = (int)(intptr_t)lv_event_get_user_data(e);
+    uint8_t *pin = (what == 1 || what == -1) ? &s_edit_trig : &s_edit_echo;
+    if (*pin == 0) return;                              // nothing loaded from the dog yet
+    *pin = step_gpio(*pin, what > 0 ? 1 : -1);
+    pins_redraw();
+}
+
+static void pins_save_cb(lv_event_t *e) {
+    (void)e;
+    if (s_edit_trig == 0) return;
+    app_dog_pins_save(s_edit_trig, s_edit_echo);        // the status line shows what happens
+    pins_redraw();
+}
+
+static void pins_close(void) {
+    if (!s_pins_page) return;
+    app_dog_pins_close();
+    lv_obj_delete_async(s_pins_page);                   // async: we may be inside the Back button's event
+    s_pins_page = NULL;
+}
+
+static void pins_back_cb(lv_event_t *e) { (void)e; pins_close(); }
+
+static lv_obj_t *pins_value(int y) {
+    lv_obj_t *l = mk_label(s_pins_page, 140, y + 14, &lv_font_montserrat_32, 0xFFFFFF, "--");
+    lv_obj_set_width(l, 130);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    return l;
+}
+
+static void pins_open_cb(lv_event_t *e) {
+    (void)e;
+    if (s_pins_page || !s_root_obj) return;
+    s_edit_trig = s_edit_echo = 0;
+    app_dog_pins_open();
+
+    s_pins_page = lv_obj_create(s_root_obj);            // opaque, full screen: covers the main page and its header
+    lv_obj_remove_style_all(s_pins_page);
+    lv_obj_set_size(s_pins_page, SCR_W, PAGE_TOP + PAGE_H);
+    lv_obj_set_pos(s_pins_page, 0, 0);
+    lv_obj_set_style_bg_color(s_pins_page, lv_color_hex(0x0B0F19), 0);
+    lv_obj_set_style_bg_opa(s_pins_page, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_pins_page, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_pins_page, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *back = mk_btn(s_pins_page, 48, 24, 96, 46, 0x2A3342, LV_SYMBOL_LEFT " Back", &lv_font_montserrat_20);
+    lv_obj_set_ext_click_area(back, 10);
+    lv_obj_add_event_cb(back, pins_back_cb, LV_EVENT_CLICKED, NULL);
+    mk_label(s_pins_page, 160, 36, &lv_font_montserrat_20, 0xF97316, "SENSOR PINS");
+
+    s_pins_cur_lbl = mk_label(s_pins_page, 20, 92, &lv_font_montserrat_14, C_DIM, "Dog uses: --");
+
+    static const char *CAPTION[2] = { "TRIG GPIO", "ECHO GPIO" };
+    for (int i = 0; i < 2; i++) {
+        int y = 144 + i * 98;
+        mk_label(s_pins_page, 34, y - 22, &lv_font_montserrat_14, C_ACCENT, CAPTION[i]);
+        lv_obj_t *m = mk_btn(s_pins_page, 30, y, 100, 64, C_BTN, "-", &lv_font_montserrat_32);
+        lv_obj_add_event_cb(m, pins_step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)-(i + 1));
+        lv_obj_t *p = mk_btn(s_pins_page, 280, y, 100, 64, C_BTN, "+", &lv_font_montserrat_32);
+        lv_obj_add_event_cb(p, pins_step_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(i + 1));
+        if (i == 0) s_pins_trig_lbl = pins_value(y);
+        else        s_pins_echo_lbl = pins_value(y);
+    }
+
+    lv_obj_t *save = mk_btn(s_pins_page, 30, 328, 350, 62, C_BARK, "SAVE TO DOG", &lv_font_montserrat_20);
+    lv_obj_add_event_cb(save, pins_save_cb, LV_EVENT_CLICKED, NULL);
+
+    s_pins_msg_lbl = mk_label(s_pins_page, 30, 408, &lv_font_montserrat_14, 0x7DD3FC, "");
+    lv_obj_set_width(s_pins_msg_lbl, 350);
+    lv_obj_set_style_text_align(s_pins_msg_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    pins_redraw();
+}
+
 // ---------------------------------------------------------------- build
 static void style_slider(lv_obj_t *sl) {
     lv_obj_set_style_bg_color(sl, lv_color_hex(0x2A3342), LV_PART_MAIN);
@@ -197,6 +332,8 @@ static void grid(const gbtn_t *list, int n, int *y) {
 }
 
 void app_dog_ui_create(lv_obj_t *root) {
+    s_root_obj = root;
+    s_pins_page = NULL;
     s_n_sec = 0;
     s_title_sec = -1;
     s_toast_until = 0;
@@ -303,18 +440,18 @@ void app_dog_ui_create(lv_obj_t *root) {
     }
     y += 2 * 82;
     mk_label(s_page, 20, y, &lv_font_montserrat_14, 0x66707F, "Tap a setting to change it");
-    y += 38;
+    y += 30;
+    lv_obj_t *pins = mk_btn(s_page, X0, y, FULL_W, BH, C_BTN, "SENSOR GPIO PINS  " LV_SYMBOL_RIGHT, &lv_font_montserrat_20);
+    lv_obj_add_event_cb(pins, pins_open_cb, LV_EVENT_CLICKED, NULL);
+    y += PITCH + 8;
 
     // ---- GYRO
     section(&y, "SPEED AND GYRO");
     snprintf(buf, sizeof(buf), "SPEED  %d%%", v.speed);
     s_speed_lbl = mk_label(s_page, 20, y, &lv_font_montserrat_14, C_DIM, buf);
-    s_read_lbl = mk_label(s_page, 150, y, &lv_font_montserrat_14, 0x7DD3FC, "Steer by Roll (tap)");
+    s_read_lbl = mk_label(s_page, 150, y, &lv_font_montserrat_14, 0x7DD3FC, "Steer by ROLL");
     lv_obj_set_width(s_read_lbl, 240);
     lv_obj_set_style_text_align(s_read_lbl, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_add_flag(s_read_lbl, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(s_read_lbl, 14);
-    lv_obj_add_event_cb(s_read_lbl, axis_cb, LV_EVENT_CLICKED, NULL);
     y += 30;
     lv_obj_t *sp = lv_slider_create(s_page);
     lv_obj_set_pos(sp, 26, y);
@@ -324,10 +461,13 @@ void app_dog_ui_create(lv_obj_t *root) {
     style_slider(sp);
     lv_obj_add_event_cb(sp, speed_cb, LV_EVENT_VALUE_CHANGED, NULL);
     y += 36;
-    s_gyro_btn = mk_btn(s_page, X0, y, BW, BH, C_BTN, "GYRO: OFF", &lv_font_montserrat_20);
+    s_gyro_btn = mk_btn(s_page, X0, y, 122, BH, C_BTN, "GYRO OFF", &lv_font_montserrat_20);
     s_gyro_lbl = lv_obj_get_child(s_gyro_btn, 0);
     lv_obj_add_event_cb(s_gyro_btn, gyro_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *zb = mk_btn(s_page, X1, y, BW, BH, C_BTN, "ZERO", &lv_font_montserrat_20);
+    lv_obj_t *ab = mk_btn(s_page, 144, y, 122, BH, C_BTN, AXIS_NAMES[v.axis], &lv_font_montserrat_20);
+    s_axis_lbl = lv_obj_get_child(ab, 0);
+    lv_obj_add_event_cb(ab, axis_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *zb = mk_btn(s_page, 273, y, 122, BH, C_BTN, "ZERO", &lv_font_montserrat_20);
     lv_obj_add_event_cb(zb, zero_cb, LV_EVENT_CLICKED, NULL);
     y += PITCH;
 
@@ -352,9 +492,10 @@ void app_dog_ui_create(lv_obj_t *root) {
 
 void app_dog_ui_close(void) {
     s_page = s_title = s_toast = NULL;
+    s_pins_page = s_root_obj = NULL;
     s_vol_lbl = s_sens_btn = s_sens_btn_lbl = s_dist_lbl = s_tag_lbl = s_th_lbl = s_th_slider = NULL;
     for (int i = 0; i < 4; i++) s_cfg_lbl[i] = NULL;
-    s_speed_lbl = s_read_lbl = s_gyro_btn = s_gyro_lbl = NULL;
+    s_speed_lbl = s_read_lbl = s_gyro_btn = s_gyro_lbl = s_axis_lbl = NULL;
     s_n_sec = 0;
 }
 
@@ -369,6 +510,7 @@ static int current_section(void) {
 }
 
 void app_dog_ui_next_section(void) {
+    if (s_pins_page) { pins_close(); return; }                  // BOOT on the pins page: back to the main page
     if (!s_page || s_n_sec == 0) return;
     int sy = (int)lv_obj_get_scroll_y(s_page);
     int max_y = sy + (int)lv_obj_get_scroll_bottom(s_page);
@@ -400,6 +542,7 @@ void app_dog_ui_refresh(void) {
     dog_view_t v;
     app_dog_get_view(&v);
     char buf[64];
+    pins_refresh(&v);
 
     // header (right side): link state, distance
     lv_obj_t *st = apps_status_label();
@@ -449,16 +592,18 @@ void app_dog_ui_refresh(void) {
     // speed / gyro
     snprintf(buf, sizeof(buf), "SPEED  %d%%", (int)v.speed);
     set_txt(s_speed_lbl, buf);
-    set_txt(s_gyro_lbl, v.gyro_on ? "GYRO: ON" : "GYRO: OFF");
+    set_txt(s_gyro_lbl, v.gyro_on ? "GYRO ON" : "GYRO OFF");
     set_bg(s_gyro_btn, v.gyro_on ? 0x2E7D32 : C_BTN, &c_gyro_bg);
 
-    const char *axis = v.steer_yaw ? "Yaw" : "Roll";
+    const char *axis = AXIS_NAMES[v.axis % 3];
+    const char *drive = (v.axis == 1) ? "ROLL" : "PITCH";
+    set_txt(s_axis_lbl, axis);
     if (!v.link_ok) snprintf(buf, sizeof(buf), "RADIO ERROR");
     else switch (v.gyro_state) {
         case DOG_GYRO_CALIB:   snprintf(buf, sizeof(buf), "Hold still... calibrating"); break;
-        case DOG_GYRO_RUN:     snprintf(buf, sizeof(buf), "Pitch %+d  %s %+d", (int)v.g_pitch, axis, (int)v.g_steer); break;
+        case DOG_GYRO_RUN:     snprintf(buf, sizeof(buf), "Drive %s %+d  Steer %s %+d", drive, (int)v.g_pitch, axis, (int)v.g_steer); break;
         case DOG_GYRO_MISSING: snprintf(buf, sizeof(buf), "IMU (QMI8658) not found"); break;
-        default:               snprintf(buf, sizeof(buf), "Steer by %s (tap)", axis); break;
+        default:               snprintf(buf, sizeof(buf), "Steer by %s", axis); break;
     }
     set_txt(s_read_lbl, buf);
 }

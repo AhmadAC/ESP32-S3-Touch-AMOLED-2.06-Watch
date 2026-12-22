@@ -17,7 +17,7 @@
 #include <stddef.h>
 
 #ifndef NOTIFY_DBG_ENABLED
-#define NOTIFY_DBG_ENABLED 1
+#define NOTIFY_DBG_ENABLED 0
 #endif
 
 #if NOTIFY_DBG_ENABLED

@@ -13,6 +13,7 @@
 //              The lift is wired the other way round: height 0 % (MIN) = the saved MAX angle, 100 % (MAX) = the saved MIN angle.
 //       GYRO   the watch IMU (QMI8658) drives the joints: ROLL -> S2 arm, PITCH -> S3 claw, YAW -> S1 wrist.
 //              GYRO on/off, ZERO, INVERT (flips every gyro axis, remembered), per-axis ON and INV, sensitivity.
+//              AXIS cycles ROLL only -> PITCH only -> YAW only -> ALL (shows MIX for any other ON combination).
 //       ACT    the arm's programmable actions 1..8: tap to run (RUN) or repeat (LOOP), SYNC, AUTO-IDLE toggle
 //       PRESET watch-side motion sequences (see PRESETS below), e.g. P&T = Pick & Throw. They are played by the tx task
 //              as timed ramps of s1/s2/s3 commands, so they work with the stock receiver firmware.
@@ -52,6 +53,9 @@ static const char *TAG = "APP_ARM";
 #define RAD2DEG              57.29578f
 #define GYRO_CALIB_SAMPLES   40
 #define GYRO_MAX_READ_FAILS  8
+#define GYRO_MAX_STEP_DEG    4            // fastest the gyro may move a joint: degrees per 20 ms loop (~200 deg/s)
+#define ROLL_HOLD_BELOW_G    0.35f        // forearm near vertical (within ~20 deg): roll cannot be measured, hold it
+#define ROLL_RESUME_ABOVE_G  0.45f
 #define EDIT_HOLD_MS         800          // after the user touched something the arm's STATUS does not overwrite it
 
 enum { PG_ARM = 0, PG_LIFT, PG_GYRO, PG_ACT, PG_PRE, PG_N };
@@ -143,6 +147,7 @@ static int s_cur_page = PG_ARM;
 static lv_timer_t *s_timer = NULL;
 static lv_obj_t *s_search_panel, *s_search_lbl;
 static lv_obj_t *s_gyro_btn, *s_gyro_lbl, *s_inv_btn, *s_inv_lbl, *s_gyro_info;
+static lv_obj_t *s_axis_lbl;
 static lv_obj_t *s_ax_lbl[3], *s_ax_en_btn[3], *s_ax_en_lbl[3], *s_ax_inv_btn[3], *s_ax_inv_lbl[3];
 static lv_obj_t *s_act_btn[8], *s_act_btn_lbl[8], *s_mode_btn, *s_mode_lbl, *s_idle_btn, *s_idle_lbl;
 static lv_obj_t *s_lift_info;
@@ -489,9 +494,11 @@ static void arm_task(void *arg) {
     uint8_t seq = 0;
     bool imu_ready = false, first = true;
     int calib_left = 0, fails = 0;
-    float gbias[3] = { 0, 0, 0 }, att[3] = { 0, 0, 0 }, att0[3] = { 0, 0, 0 };
+    float gbias[3] = { 0, 0, 0 }, att[3] = { 0, 0, 0 };
     float base[4] = { 90, 90, 90, 90 };
     int last_ver = s_anchor_ver;
+    float prev[3] = { 0, 0, 0 }, rel[3] = { 0, 0, 0 };     // rel = continuous rotation since the anchor (no +-180 flip)
+    bool roll_hold = false;
     int64_t last_us = esp_timer_get_time();
     const robot_cfg_t *cfg = robot_cfg();
     int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time(), last_poll = 0, last_probe = 0;
@@ -576,7 +583,6 @@ static void arm_task(void *arg) {
                         for (int i = 0; i < 3; i++) gbias[i] += g[i] / (float)GYRO_CALIB_SAMPLES;
                         if (--calib_left == 0) {
                             for (int j = 0; j < 4; j++) base[j] = (float)s_ang[j];   // start from the pose the arm has: no jump
-                            for (int i = 0; i < 3; i++) att0[i] = att[i];
                             last_ver = s_anchor_ver;
                             s_gyro_zero_req = false;
                             s_gyro_state = G_RUN;
@@ -585,31 +591,55 @@ static void arm_task(void *arg) {
                         for (int i = 0; i < 3; i++) g[i] -= gbias[i];
                         float roll_acc  = atan2f(a[1], a[2]) * RAD2DEG;
                         float pitch_acc = atan2f(-a[0], sqrtf(a[1] * a[1] + a[2] * a[2])) * RAD2DEG;
-                        if (first) { att[0] = roll_acc; att[1] = pitch_acc; att[2] = 0; first = false; for (int i = 0; i < 3; i++) att0[i] = att[i]; }
-                        else {
-                            att[0] = 0.97f * (att[0] + g[0] * dt) + 0.03f * roll_acc;
-                            att[1] = 0.97f * (att[1] + g[1] * dt) + 0.03f * pitch_acc;
+                        bool reanchor_roll = false;
+                        if (first) {
+                            att[0] = roll_acc; att[1] = pitch_acc; att[2] = 0; first = false; roll_hold = false;
+                            for (int i = 0; i < 3; i++) { prev[i] = att[i]; rel[i] = 0; }
+                        } else {
+                            // trust the accelerometer only while it reads about 1 g (not while the arm is being jerked)
+                            float mag = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+                            float k = (mag > 0.8f && mag < 1.2f) ? 0.03f : 0.0f;
+                            float yz = sqrtf(a[1] * a[1] + a[2] * a[2]);
+                            if (!roll_hold && yz < ROLL_HOLD_BELOW_G) roll_hold = true;
+                            else if (roll_hold && yz > ROLL_RESUME_ABOVE_G) {
+                                roll_hold = false;
+                                att[0] = roll_acc;
+                                reanchor_roll = true;               // carry on from where the shoulder is now
+                            }
+                            // blend along the SHORT way round: +179 and -179 are 2 deg apart, not 358
+                            if (!roll_hold) {
+                                float r = att[0] + g[0] * dt;
+                                att[0] = wrap180(r + k * wrap180(roll_acc - r));
+                            }
+                            float pt = att[1] + g[1] * dt;
+                            att[1] = pt + k * (pitch_acc - pt);
                             if (fabsf(g[2]) > 0.6f) att[2] += g[2] * dt;
                         }
+                        if (reanchor_roll) {
+                            prev[0] = att[0]; rel[0] = 0;
+                            base[AX_JOINT[0]] = (float)s_ang[AX_JOINT[0]];
+                        }
                         if (s_gyro_zero_req) {                       // ZERO: this pose = joints centred at 90
-                            for (int i = 0; i < 3; i++) { att0[i] = att[i]; base[AX_JOINT[i]] = 90.f; }
+                            for (int i = 0; i < 3; i++) { prev[i] = att[i]; rel[i] = 0; base[AX_JOINT[i]] = 90.f; }
                             s_gyro_zero_req = false;
                             last_ver = s_anchor_ver;
                         }
                         if (last_ver != s_anchor_ver) {              // INVERT / axis changed: keep the joints where they are
                             for (int j = 0; j < 4; j++) base[j] = (float)s_ang[j];
-                            for (int i = 0; i < 3; i++) att0[i] = att[i];
+                            for (int i = 0; i < 3; i++) { prev[i] = att[i]; rel[i] = 0; }
                             last_ver = s_anchor_ver;
                         }
+                        for (int i = 0; i < 3; i++) { rel[i] += wrap180(att[i] - prev[i]); prev[i] = att[i]; }
                         float gain = (float)s_gain20 * 0.05f;
                         for (int i = 0; i < 3; i++) {
                             if (!(s_ax_en & (1 << i))) { s_gyro_delta[i] = 0; continue; }
                             float sign = i == 0 ? (float)cfg->roll_sign : (i == 1 ? (float)cfg->pitch_sign : (float)cfg->yaw_sign);
                             if (s_invert) sign = -sign;
                             if (s_ax_inv & (1 << i)) sign = -sign;
-                            float d = wrap180(att[i] - att0[i]) * sign * gain;
+                            float d = rel[i] * sign * gain;
                             int j = AX_JOINT[i];
                             int v = joint_clamp(j, (int)lrintf(base[j] + d));
+                            v = clampi(v, s_ang[j] - GYRO_MAX_STEP_DEG, s_ang[j] + GYRO_MAX_STEP_DEG);
                             s_gyro_delta[i] = (int)lrintf(d);
                             if (v != s_ang[j]) joint_set(j, v, false);
                         }
@@ -830,7 +860,7 @@ static void page_destroy(int pg) {
         case PG_LIFT: memset(&s_row[R_LIFT], 0, sizeof(s_row[R_LIFT])); s_lift_info = NULL; break;
         case PG_GYRO:
             memset(&s_row[R_GAIN], 0, sizeof(s_row[R_GAIN]));
-            s_gyro_btn = s_gyro_lbl = s_inv_btn = s_inv_lbl = s_gyro_info = NULL;
+            s_gyro_btn = s_gyro_lbl = s_inv_btn = s_inv_lbl = s_gyro_info = s_axis_lbl = NULL;
             for (int i = 0; i < 3; i++) s_ax_lbl[i] = s_ax_en_btn[i] = s_ax_en_lbl[i] = s_ax_inv_btn[i] = s_ax_inv_lbl[i] = NULL;
             break;
         case PG_ACT:
@@ -936,6 +966,14 @@ static void invert_cb(lv_event_t *e) {
     prefs_save();
 }
 
+// AXIS button, as in the Servo app: one axis at a time, plus ALL
+static void axis_cb(lv_event_t *e) {
+    (void)e;
+    s_ax_en = (s_ax_en == 1) ? 2 : (s_ax_en == 2) ? 4 : (s_ax_en == 4) ? 7 : 1;
+    s_anchor_ver++;                                        // keep the joints where they are
+    prefs_save();
+}
+
 static void ax_en_cb(lv_event_t *e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     s_ax_en ^= (uint8_t)(1 << i);
@@ -1015,6 +1053,8 @@ static void ui_timer_cb(lv_timer_t *t) {
     bool gon = s_gyro_on;
     set_btn(s_gyro_btn, s_gyro_lbl, gon, 0x2E7D32, "GYRO: ON", "GYRO: OFF");
     set_btn(s_inv_btn, s_inv_lbl, s_invert, 0xEF6C00, "INVERT: ON", "INVERT: OFF");
+    lv_label_set_text(s_axis_lbl, s_ax_en == 1 ? "AXIS: ROLL" : s_ax_en == 2 ? "AXIS: PITCH" :
+                                  s_ax_en == 4 ? "AXIS: YAW" : s_ax_en == 7 ? "AXIS: ALL" : "AXIS: MIX");
     static const char *AXN[3] = { "ROLL -> S2 ARM", "PITCH -> S3 CLAW", "YAW -> S1 WRIST" };
     for (int i = 0; i < 3; i++) {
         set_btn(s_ax_en_btn[i], s_ax_en_lbl[i], s_ax_en & (1 << i), 0x2E7D32, "ON", "OFF");
@@ -1124,9 +1164,12 @@ static void build_page(int which) {
     lv_obj_add_event_cb(s_gyro_btn, gyro_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *zb = apps_button(pg, 210, 0, 185, 50, lv_color_hex(0x2A3342), "ZERO", &lv_font_montserrat_20);
     lv_obj_add_event_cb(zb, zero_cb, LV_EVENT_CLICKED, NULL);
-    s_inv_btn = apps_button(pg, 15, 58, 380, 46, lv_color_hex(0x2A3342), "INVERT: OFF", &lv_font_montserrat_20);
+    s_inv_btn = apps_button(pg, 15, 58, 185, 46, lv_color_hex(0x2A3342), "INVERT: OFF", &lv_font_montserrat_20);
     s_inv_lbl = lv_obj_get_child(s_inv_btn, 0);
     lv_obj_add_event_cb(s_inv_btn, invert_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *ab = apps_button(pg, 210, 58, 185, 46, lv_color_hex(0x2A3342), "AXIS: MIX", &lv_font_montserrat_20);
+    s_axis_lbl = lv_obj_get_child(ab, 0);
+    lv_obj_add_event_cb(ab, axis_cb, LV_EVENT_CLICKED, NULL);
     make_row(pg, R_GAIN, 108, "SENSITIVITY", 0xA855F7);
     for (int i = 0; i < 3; i++) {
         int y = 180 + i * 44;
