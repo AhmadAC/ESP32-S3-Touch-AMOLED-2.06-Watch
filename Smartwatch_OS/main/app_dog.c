@@ -151,6 +151,7 @@ static uint8_t s_rx_mac[6];
 static bool s_rx_new = false;
 
 static volatile bool s_open = false;
+static volatile bool s_stop_req = false;      // STOP pressed: tx task sends the halt gesture next
 static volatile bool s_run = false;
 static volatile bool s_section_req = false;     // BOOT click, consumed by the UI timer
 static bool s_link_ok = false;                  // ESP-NOW started
@@ -223,6 +224,13 @@ static void gq_clear(void) {
 // tx task: start the next queued gesture once the previous one has been repeated for GESTURE_HOLD_MS.
 // A new gseq makes the dog run it; the gesture id is repeated in the control packets because the radio is lossy.
 static void gesture_dispatch(void) {
+    if (s_stop_req) {                                 // STOP does not wait for the current gesture's hold time
+        s_stop_req = false;
+        s_gesture = DOG_G_RELAX;                      // the dog's "stop" action: ends any gait, even when safety locked
+        s_gesture_until_ms = now_ms() + GESTURE_HOLD_MS;
+        s_gseq = (uint8_t)(s_gseq + 1);
+        return;
+    }
     if ((int32_t)(now_ms() - s_gesture_until_ms) < 0) return;
     uint8_t id;
     if (!gq_pop(&id)) return;
@@ -320,7 +328,9 @@ static void sensor_fire(bool trip) {
 // ---------------------------------------------------------------- UI entry points (LVGL thread)
 void app_dog_stop(void) {
     s_gyro_on = false;
-    stop_all();
+    stop_all();                                       // zero throttle only ends joystick / gyro driving
+    gq_clear();                                       // nothing queued may run after STOP
+    s_stop_req = true;                                // ends crawl and other actions the dog is running itself
 }
 
 void app_dog_set_speed(uint8_t pct) {
@@ -358,7 +368,8 @@ static void pins_start_request(uint8_t type) {
 }
 
 void app_dog_pins_open(void) {
-    app_dog_stop();                          // no walking while the sensor is being re-wired
+    s_gyro_on = false;                       // no walking while the sensor is being re-wired
+    stop_all();
     portENTER_CRITICAL(&s_rx_lock);
     s_pins_page = true;
     s_pins_known = false;
@@ -800,6 +811,7 @@ void apps_open_dog(lv_event_t *e) {
     s_gyro_on = false; s_zero_req = false; s_gyro_state = G_OFF;
     s_g_pitch = s_g_steer = 0;
     gq_clear();
+    s_stop_req = false;
     s_gesture = DOG_G_NONE; s_gesture_until_ms = now_ms(); s_gseq = 0;
     s_linked = false; s_dog_dist = 255; s_dog_vol = 255; s_dog_flags = 0; s_tripped = false;
     s_section_req = false;
