@@ -189,12 +189,18 @@ static void gesture_dispatch(void) {
     s_gesture = id;
     s_gesture_until_ms = now_ms() + GESTURE_HOLD_MS;
     s_gseq = (uint8_t)(s_gseq + 1);                   // last: the dog runs the gesture when it sees a new counter
+    ESP_LOGI(TAG, "[DBG] TX gesture %u (gseq %u)", (unsigned)id, (unsigned)s_gseq);
 }
 
 bool app_dog_send_gesture(uint8_t id) {
     if (id == DOG_G_NONE || id >= DOG_G_COUNT) return false;
-    if (!s_open || !s_linked) return false;
-    return gq_push(id);
+    if (!s_open || !s_linked) {
+        ESP_LOGW(TAG, "[DBG] gesture %u NOT sent: open=%d linked=%d", (unsigned)id, (int)s_open, (int)s_linked);
+        return false;
+    }
+    bool ok = gq_push(id);
+    ESP_LOGI(TAG, "[DBG] gesture %u %s", (unsigned)id, ok ? "queued" : "NOT queued (queue full)");
+    return ok;
 }
 
 // ---------------------------------------------------------------- settings stored in flash
@@ -378,6 +384,10 @@ static void dog_task(void *arg) {
     int64_t last_rx = 0, last_disc = 0, last_hop = esp_timer_get_time();
     bool tripped = false;                               // obstacle logic state
     int clear_cnt = 0;
+    unsigned dbg_rx = 0;                                // [DBG] STATUS packets in the last second
+    int64_t dbg_last = now_ms() * 1000LL;
+    int dbg_flags = -1;                                 // [DBG] last flags seen, to print changes at once
+    ESP_LOGI(TAG, "[DBG] dog task started");
     robot_link_set_channel(HOP_ORDER[hop_i]);
     s_chan = robot_link_channel();
 
@@ -404,6 +414,14 @@ static void dog_task(void *arg) {
                 s_dog_vol = rp.vol;
                 s_dog_flags = rp.flags;
                 fresh = true; f_dist = rp.dist; f_flags = rp.flags;
+                dbg_rx++;
+                if ((int)rp.flags != dbg_flags) {
+                    ESP_LOGI(TAG, "[DBG] STATUS flags changed: 0x%02x -> 0x%02x (sensor armed=%d, obstacle lock=%d) dist=%u cm",
+                             (unsigned)(dbg_flags < 0 ? 0 : dbg_flags), (unsigned)rp.flags,
+                             (int)((rp.flags & DOG_FLAG_SENSOR_ARMED) != 0), (int)((rp.flags & DOG_FLAG_SAFETY_LOCK) != 0),
+                             (unsigned)rp.dist);
+                    dbg_flags = rp.flags;
+                }
             }
         }
 
@@ -543,6 +561,15 @@ static void dog_task(void *arg) {
         }
         tick++;
         s_chan = robot_link_channel();
+        if (now - dbg_last >= 1000000) {
+            dbg_last = now;
+            ESP_LOGI(TAG, "[DBG] %s ch=%d rx/s=%u dist=%u cm (255=no echo) flags=0x%02x armed=%d lock=%d vol=%u | watch: thresh=%u tripped=%d trip_act=%d trip_aud=%d | gyro=%d speed=%d queued=%u",
+                     linked ? "LINKED" : "SEARCHING", (int)robot_link_channel(), dbg_rx, (unsigned)s_dog_dist, (unsigned)s_dog_flags,
+                     (int)((s_dog_flags & DOG_FLAG_SENSOR_ARMED) != 0), (int)((s_dog_flags & DOG_FLAG_SAFETY_LOCK) != 0),
+                     (unsigned)s_dog_vol, (unsigned)s_cfg.thresh, (int)tripped, (int)s_cfg.trip_act, (int)s_cfg.trip_aud,
+                     (int)s_gyro_on, (int)s_speed, (unsigned)s_gq_cnt);
+            dbg_rx = 0;
+        }
         vTaskDelay(pdMS_TO_TICKS(25));
     }
     if (imu_ready) qmi8658_deinit();
@@ -573,6 +600,7 @@ static void ui_timer_cb(lv_timer_t *t) {
 }
 
 static void on_close(void) {
+    ESP_LOGI(TAG, "[DBG] Dog app closed");
     s_open = false;
     s_gyro_on = false;
     stop_all();
@@ -606,6 +634,9 @@ void apps_open_dog(lv_event_t *e) {
     s_linked = false; s_dog_dist = 255; s_dog_vol = 255; s_dog_flags = 0; s_tripped = false;
     s_section_req = false;
     cfg_load();
+    ESP_LOGI(TAG, "[DBG] Dog app opened: radio %s, sensor settings: thresh=%u cm, trip_act=%d trip_aud=%d clear_act=%d clear_aud=%d",
+             s_link_ok ? "OK" : "FAILED", (unsigned)s_cfg.thresh, (int)s_cfg.trip_act, (int)s_cfg.trip_aud,
+             (int)s_cfg.clear_act, (int)s_cfg.clear_aud);
     stop_all();
     if (s_link_ok) robot_link_set_rx_cb(on_rx);
 
