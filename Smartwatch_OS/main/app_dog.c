@@ -14,13 +14,14 @@
 //              ROLL, PITCH (then roll walks forward / back) or YAW.
 //   BOOT button, single click: scroll to the next section (routed here by hardware_button.c).
 //
+// The dog alone plays the sensor sounds; the watch copies its sound choices and threshold to the dog (SENSOR_SET).
 // Obstacle sensor. Like the web app, the watch does the thinking: the dog reports its ultrasonic distance and whether the
 // sensor is armed in every STATUS packet. While armed, a reading below the threshold TRIPS (action + audio run once);
 // two readings at or above the threshold in a row CLEAR it (action + audio run once). Tripped actions: Sit, Stop, Walk Back,
 // None. Cleared actions: Stand Up, Walk Fwd, None. Audio: Test Tone (beep), Dog Bark, Mute. A tripped action other than
 // None ends gyro mode first so the gyro cannot walk the dog on. The ENABLED / DISABLED button sends the dog's own
 // "sensor on / off" toggle gesture and shows the armed flag the dog reports. The threshold and the four choices are
-// kept in flash (NVS namespace "dogapp"). The dog's built-in safety halt keeps the threshold stored in the dog.
+// kept in flash (NVS namespace "dogapp"). The dog's built-in safety halt uses the same threshold.
 //
 // Link: no pairing and no router. The app broadcasts DISCOVER while it hops over the Wi-Fi channels (6, 1, 11, then the
 // rest; the dog's own access point is on channel 6) until the dog answers with a STATUS packet. Header: SEARCH CH n,
@@ -141,6 +142,10 @@ static uint8_t s_pins_rx_mac[6];
 static bool    s_pins_rx_new = false;
 
 static portMUX_TYPE s_rx_lock = portMUX_INITIALIZER_UNLOCKED;
+
+// ---- sensor sounds + threshold, copied to the dog ----
+static volatile bool s_sync_req = false;     // something changed (or just linked): send again
+static volatile int  s_sync_ack = -1;        // seq of the last SENSOR_ACK
 static dog_packet_t s_rx_pkt;
 static uint8_t s_rx_mac[6];
 static bool s_rx_new = false;
@@ -255,6 +260,7 @@ static void cfg_load(void) {
 }
 
 void app_dog_sensor_save(void) {
+    s_sync_req = true;                          // the dog plays the sounds, so tell it
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGW(TAG, "could not open NVS: sensor settings not saved");
@@ -287,11 +293,6 @@ void app_dog_sensor_cycle(int which) {
 }
 
 // ---------------------------------------------------------------- obstacle sensor actions (tx task)
-static void sensor_audio(uint8_t a) {
-    if (a == DOG_AU_TONE) gq_push(DOG_G_BEEP);
-    else if (a == DOG_AU_BARK) gq_push(DOG_G_BARK);
-}
-
 // True when the action drives or stops the dog, so gyro mode has to end first (the gyro would overwrite it).
 static bool sensor_takes_over(bool trip) {
     return trip ? (s_cfg.trip_act != DOG_TA_NONE) : (s_cfg.clear_act == DOG_CA_FWD);
@@ -306,7 +307,6 @@ static void sensor_fire(bool trip) {
             case DOG_TA_BACK: s_steer = 0; s_thr = (int8_t)-s_speed; update_cmd(); break;
             default: break;
         }
-        sensor_audio(s_cfg.trip_aud);
     } else {
         ESP_LOGI(TAG, "obstacle CLEARED: action %d, audio %d", (int)s_cfg.clear_act, (int)s_cfg.clear_aud);
         switch (s_cfg.clear_act) {
@@ -314,7 +314,6 @@ static void sensor_fire(bool trip) {
             case DOG_CA_FWD:   s_steer = 0; s_thr = (int8_t)s_speed; update_cmd(); break;
             default: break;
         }
-        sensor_audio(s_cfg.clear_aud);
     }
 }
 
@@ -470,6 +469,10 @@ void app_dog_get_view(dog_view_t *v) {
 // ---------------------------------------------------------------- radio
 static void on_rx(const uint8_t *mac, const uint8_t *data, int len) {
     if (len < 3 || data[0] != 'W' || data[1] != 'D') return;
+    if (len == (int)sizeof(dog_sensor_packet_t) && data[2] == DOG_PKT_SENSOR_ACK) {
+        s_sync_ack = data[3];
+        return;
+    }
     if (len == (int)sizeof(dog_pins_packet_t) && data[2] == DOG_PKT_PINS) {
         portENTER_CRITICAL(&s_rx_lock);
         memcpy(&s_pins_rx, data, sizeof(s_pins_rx));
@@ -500,6 +503,26 @@ static void send_ctrl(uint8_t seq, int8_t thr, int8_t steer, uint8_t cmd, uint8_
     dog_packet_t p = { .magic = { 'W', 'D' }, .type = DOG_PKT_CTRL, .seq = seq, .throttle = thr, .steer = steer,
                        .cmd = cmd, .speed = s_speed, .gesture = gesture, .gseq = s_gseq };
     robot_link_send(&p, sizeof(p));
+}
+
+// tx task: send the sensor settings until the dog confirms them
+static void sync_service(int64_t now, bool linked) {
+    static uint8_t seq = 0;
+    static int tries = 0;
+    static bool pending = false;
+    static int64_t last_send = 0;
+    if (s_sync_req) { s_sync_req = false; seq++; tries = 0; pending = true; s_sync_ack = -1; }
+    if (pending && s_sync_ack == seq) pending = false;
+    if (!pending || !linked || now - last_send < PINS_RESEND_US) return;
+    if (tries++ >= PINS_MAX_TRIES) {
+        pending = false;
+        ESP_LOGW(TAG, "dog did not confirm the sensor settings (old dog firmware?)");
+        return;
+    }
+    dog_sensor_packet_t p = { .magic = { 'W', 'D' }, .type = DOG_PKT_SENSOR_SET, .seq = seq,
+                              .trip_aud = s_cfg.trip_aud, .clear_aud = s_cfg.clear_aud, .thresh = s_cfg.thresh };
+    robot_link_send(&p, sizeof(p));
+    last_send = now;
 }
 
 static void dog_task(void *arg) {
@@ -535,6 +558,7 @@ static void dog_task(void *arg) {
             if (!linked && robot_link_set_peer(rmac) == ESP_OK) {
                 memcpy(dog_mac, rmac, 6);
                 linked = true;
+                s_sync_req = true;
                 s_last_chan = robot_link_channel();
                 ESP_LOGI(TAG, "linked to %02x:%02x:%02x:%02x:%02x:%02x on channel %d",
                          rmac[0], rmac[1], rmac[2], rmac[3], rmac[4], rmac[5], robot_link_channel());
@@ -690,6 +714,7 @@ static void dog_task(void *arg) {
             }
         }
         pins_service(now, linked, dog_mac);
+        sync_service(now, linked);
         s_chan = robot_link_channel();
         bool busy = s_gyro_on || imu_ready || now - last_active < CTRL_FAST_HOLD_US;
         vTaskDelay(pdMS_TO_TICKS(busy ? 25 : 50));

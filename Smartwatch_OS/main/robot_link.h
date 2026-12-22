@@ -154,6 +154,20 @@ typedef struct __attribute__((packed)) {
     uint8_t result;     // PINS: DOG_PINS_*
 } dog_pins_packet_t;
 
+// Obstacle sensor sounds and threshold. The dog runs its own safety routine, so it has to know what the watch shows.
+//   SENSOR_SET  watch -> dog   "use and save these"
+//   SENSOR_ACK  dog -> watch   the same packet back (same seq) once stored
+#define DOG_PKT_SENSOR_SET      7
+#define DOG_PKT_SENSOR_ACK      8
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','D'
+    uint8_t type;       // DOG_PKT_SENSOR_*
+    uint8_t seq;
+    uint8_t trip_aud;   // 0 test tone, 1 bark, 2 mute
+    uint8_t clear_aud;
+    uint8_t thresh;     // cm
+} dog_sensor_packet_t;
+
 typedef struct {
     uint8_t channel;
     uint8_t car_mac[6];
