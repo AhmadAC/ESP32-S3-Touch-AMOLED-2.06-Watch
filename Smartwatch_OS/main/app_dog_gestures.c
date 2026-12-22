@@ -40,9 +40,8 @@ static const gesture_btn_t GESTURES[] = {
     { DOG_G_RELAX,          "RELAX",        C_STOP    },
     { DOG_G_CRAWL,          "CRAWL",        C_MOVE    },
     { DOG_G_LEAP,           "LEAP",         C_MOVE    },
-    // The dog's step animations walk the opposite way to their old names, so the labels are swapped to match.
-    { DOG_G_STEP_BACK,      "STEP FWD",     C_MOVE    },
-    { DOG_G_STEP_FWD,       "STEP BACK",    C_MOVE    },
+    { DOG_G_STEP_FWD,       "STEP FWD",     C_MOVE    },
+    { DOG_G_STEP_BACK,      "STEP BACK",    C_MOVE    },
     { DOG_G_WAVE_L,         "WAVE L",       C_WAVE    },
     { DOG_G_WAVE_R,         "WAVE R",       C_WAVE    },
     { DOG_G_WAVE_BL,        "BACK WAVE L",  C_WAVE    },

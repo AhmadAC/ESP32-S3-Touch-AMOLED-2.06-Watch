@@ -48,9 +48,8 @@ static const gbtn_t MOTION[] = {
     { DOG_G_LEAP,         "Leap"       },
     { DOG_G_STRETCH_DOWN, "Stretch Dn" },
     { DOG_G_STRETCH_BACK, "Stretch Bk" },
-    // The dog's step animations walk the opposite way to their old names, so the labels are swapped to match.
-    { DOG_G_STEP_BACK,    "Step Fwd"   },
-    { DOG_G_STEP_FWD,     "Step Bwd"   },
+    { DOG_G_STEP_FWD,     "Step Fwd"   },
+    { DOG_G_STEP_BACK,    "Step Bwd"   },
 };
 static const gbtn_t TRICKS[] = {
     { DOG_G_WAVE_L,       "Wave L"      },
