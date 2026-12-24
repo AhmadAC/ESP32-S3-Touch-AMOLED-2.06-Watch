@@ -78,6 +78,18 @@ typedef struct __attribute__((packed)) {
 // flags = SERVO_MOTOR_FWD or SERVO_MOTOR_REV (neither = stop). Sent every 100 ms while the MOTOR screen is open, so the
 // receiver should stop the motor when no MOTOR packet arrives for ~600 ms (see robot_receivers/servo_motor_patch.cpp).
 #define SERVO_PKT_MOTOR           4
+// ServoCar app: drive_packet_t, same 'W','S' magic. Sent every 100 ms; the receiver stops the wheels after 600 ms of
+// silence. STATUS flag SERVO_STATUS_DRIVE_OK tells the watch that the receiver understands it.
+#define SERVO_PKT_DRIVE           5
+#define SERVO_STATUS_DRIVE_OK     0x02
+#define SERVO_STATUS_NO_WHEEL     0x04   // a wheel GPIO has no 360 servo on the receiver
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];
+    uint8_t type;
+    uint8_t seq;
+    uint8_t gap_ms;                      // delay between servos
+    struct __attribute__((packed)) { uint8_t gpio; uint8_t angle; } wheel[4];   // FL, FR, BL, BR; gpio 0 = none
+} drive_packet_t;
 #define SERVO_MOTOR_FWD           0x01
 #define SERVO_MOTOR_REV           0x02
 

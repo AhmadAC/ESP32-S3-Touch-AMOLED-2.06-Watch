@@ -14,6 +14,7 @@ void apps_open_recorder(lv_event_t *e);
 void apps_open_hand(lv_event_t *e);
 void apps_open_car(lv_event_t *e);
 void apps_open_servo(lv_event_t *e);
+void apps_open_servocar(lv_event_t *e);    // app_servocar.c: 4 x 360 servo car over ESP-NOW
 void apps_open_notify(lv_event_t *e);   // app_notify.c: iPhone notifications (ANCS)
 void apps_open_alarm(lv_event_t *e);       // app_alarm.c: alarm clock (alarms.c holds the data)
 void apps_open_stopwatch(lv_event_t *e);   // app_stopwatch.c

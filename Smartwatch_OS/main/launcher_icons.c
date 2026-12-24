@@ -142,6 +142,16 @@ static void glyph_servo(lv_obj_t * t, lv_color_t tile_col) {
     lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
 }
 
+static void glyph_servocar(lv_obj_t * t, lv_color_t tile_col) {
+    lv_color_t w = lv_color_white();
+    shape(t, 46, 84, 14, w, 0, 0);                          // chassis, seen from above
+    shape(t, 30, 20, 5, tile_col, 0, -14);                  // windscreen
+    shape(t, 18, 30, 6, w, -36, -24);                       // four wheels
+    shape(t, 18, 30, 6, w, 36, -24);
+    shape(t, 18, 30, 6, w, -36, 24);
+    shape(t, 18, 30, 6, w, 36, 24);
+}
+
 static void glyph_notify(lv_obj_t * t, lv_color_t tile_col) {
     lv_color_t w = lv_color_white();
     shape(t, 62, 52, 26, w, 0, -8);                         // bell dome
@@ -326,6 +336,7 @@ void launcher_icons_create(lv_obj_t * parent,
         { 0x00897B, "Hand",      glyph_hand,      on_hand },
         { 0x3949AB, "Car",       glyph_car,       on_car },
         { 0x1E293B, "Servo",     glyph_servo,     on_servo },
+        { 0x6D28D9, "ServoCar",  glyph_servocar,  apps_open_servocar },
         { 0xFB8C00, "Notify",    glyph_notify,    apps_open_notify },
         { 0x1E293B, "Dog",       glyph_dog,       apps_open_dog },
         { 0x26A69A, "Stopwatch", glyph_stopwatch, apps_open_stopwatch },
