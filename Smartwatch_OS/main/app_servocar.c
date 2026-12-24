@@ -3,16 +3,28 @@
 // ServoCar: drives 4 x 360 degree servos on the ESP32_Zero_ServoDC board over ESP-NOW.
 // The watch sends the state of all four wheels every 100 ms; the board staggers the servos and stops them
 // if the watch goes quiet. Wheels are identified by the GPIO their servo is on (SETUP screen).
+//
+// SD card: a setup backup shared from the web app (.json or .txt in the card's top folder) is loaded when the app
+// opens, if it changed since the last load. SETUP > LOAD SD loads it again. The newest matching file wins.
 #include "apps_hub.h"
 #include "robot_link.h"
+#include "sd_card.h"
+#include "cJSON.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
+#include <strings.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #define NVS_NS            "smartwatch"
-#define NVS_KEY           "servocar"
+#define NVS_KEY           "servocar2"      // new key: replaces the settings saved with the old default wiring
+#define NVS_HASH_KEY      "car_sdhash"     // fingerprint of the SD file already loaded
+#define SD_FILE_MAX       65536
 #define LINK_TIMEOUT_US   2500000
 #define SEND_EVERY_US     100000
 #define TEST_US           700000
@@ -30,6 +42,8 @@ typedef struct {
 } car_cfg_t;
 
 static car_cfg_t s_cfg;
+static const char *s_note = "";
+static int64_t s_note_until = 0;
 static volatile int s_move = M_STOP;
 static volatile int s_test_wheel = -1;
 static volatile int64_t s_test_until = 0;
@@ -46,8 +60,8 @@ static lv_obj_t *s_setup = NULL, *s_pin_lbl[4], *s_inv_btn[4], *s_gap_lbl;
 
 // ---------------------------------------------------------------- settings
 static void cfg_load(void) {
-    // Defaults: Dfl = GPIO 9, Cfr = 10, Abl = 4, Bbr = 6. Right side wheels are mirrored, so inverted.
-    car_cfg_t def = { .gpio = { 9, 10, 4, 6 }, .inv = { 0, 1, 0, 1 }, .speed = 60, .gap = 40, .hold = 1, .scope = 0 };
+    // Defaults from the "Car" setup: Fl = GPIO 4, Fr = 6, Bl = 9, Br = 10. Right side wheels are inverted.
+    car_cfg_t def = { .gpio = { 4, 6, 9, 10 }, .inv = { 0, 1, 0, 1 }, .speed = 40, .gap = 40, .hold = 0, .scope = 0 };
     s_cfg = def;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
@@ -65,6 +79,129 @@ static void cfg_save(void) {
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+// ---------------------------------------------------------------- SD card backup
+static int json_int(const cJSON *o, const char *key, int fallback, int lo, int hi) {
+    const cJSON *v = cJSON_GetObjectItem(o, key);
+    if (!cJSON_IsNumber(v)) return fallback;
+    return v->valueint < lo ? lo : (v->valueint > hi ? hi : v->valueint);
+}
+
+static bool name_ends_with(const char *name, const char *end) {
+    size_t n = strlen(name), e = strlen(end);
+    return n >= e && strcasecmp(name + n - e, end) == 0;
+}
+
+// Fills `out` from one saved setup. Wheels follow the web app's rule: the chosen servo id, else the servo whose
+// name ends in fl / fr / bl / br. Returns false if it has no usable 360 wheel.
+static bool apply_profile(const cJSON *profile, car_cfg_t *out) {
+    static const char *KEY[4] = { "FL", "FR", "BL", "BR" };
+    const cJSON *servos = cJSON_GetObjectItem(profile, "servos");
+    const cJSON *linked = cJSON_GetObjectItem(profile, "linked");
+    const cJSON *wheels = cJSON_GetObjectItem(linked, "wheels");
+    if (!cJSON_IsArray(servos) || !cJSON_IsObject(wheels)) return false;
+
+    int found = 0;
+    for (int i = 0; i < 4; i++) {
+        const cJSON *w = cJSON_GetObjectItem(wheels, KEY[i]);
+        const cJSON *id = cJSON_GetObjectItem(w, "id");
+        out->gpio[i] = 0;
+        out->inv[i] = cJSON_IsTrue(cJSON_GetObjectItem(w, "inv"));
+        const cJSON *s;
+        cJSON_ArrayForEach(s, servos) {
+            const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(s, "type"));
+            const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(s, "name"));
+            if (!type || strcmp(type, "cont") != 0) continue;
+            bool match = cJSON_IsNumber(id) ? json_int(s, "id", -2, 0, 255) == id->valueint
+                                            : (name && name_ends_with(name, KEY[i]));
+            if (match) {
+                out->gpio[i] = (uint8_t)json_int(s, "gpio", 0, 0, 48);
+                if (out->gpio[i]) found++;
+                break;
+            }
+        }
+    }
+    if (!found) return false;
+
+    out->speed = (uint8_t)json_int(linked, "speed", out->speed, 10, 100);
+    out->gap = (uint8_t)json_int(linked, "gap", out->gap, 20, 200);
+    const cJSON *hold = cJSON_GetObjectItem(linked, "hold");
+    if (cJSON_IsBool(hold)) out->hold = cJSON_IsTrue(hold);
+    const char *scope = cJSON_GetStringValue(cJSON_GetObjectItem(linked, "scope"));
+    if (scope) out->scope = strcmp(scope, "front") == 0 ? 1 : (strcmp(scope, "back") == 0 ? 2 : 0);
+    return true;
+}
+
+// The file holds a list of setups; the last usable one is taken.
+static bool parse_backup(const char *text, car_cfg_t *out) {
+    cJSON *root = cJSON_Parse(text);
+    if (!root) return false;
+    bool ok = false;
+    if (cJSON_IsArray(root)) {
+        for (int i = cJSON_GetArraySize(root) - 1; i >= 0 && !ok; i--) {
+            car_cfg_t c = s_cfg;
+            ok = apply_profile(cJSON_GetArrayItem(root, i), &c);
+            if (ok) *out = c;
+        }
+    } else {
+        car_cfg_t c = s_cfg;
+        ok = apply_profile(root, &c);
+        if (ok) *out = c;
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+// Returns a message for the screen, or NULL when there is nothing new to report.
+static const char *sd_load(bool force) {
+    if (!sd_card_mount()) return force ? "No SD card" : NULL;
+    DIR *dir = opendir(SD_MOUNT_POINT);
+    if (!dir) return force ? "Could not read the SD card" : NULL;
+
+    car_cfg_t best = s_cfg;
+    time_t best_time = 0;
+    uint32_t best_hash = 0;
+    bool have = false;
+    static char path[300];
+    struct dirent *d;
+    while ((d = readdir(dir)) != NULL) {
+        if (d->d_name[0] == '.' || !(name_ends_with(d->d_name, ".json") || name_ends_with(d->d_name, ".txt"))) continue;
+        snprintf(path, sizeof(path), "%s/%s", SD_MOUNT_POINT, d->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > SD_FILE_MAX) continue;
+        if (have && st.st_mtime < best_time) continue;
+        char *text = malloc(st.st_size + 1);
+        if (!text) continue;
+        FILE *f = fopen(path, "rb");
+        size_t n = f ? fread(text, 1, st.st_size, f) : 0;
+        if (f) fclose(f);
+        text[n] = 0;
+        car_cfg_t c;
+        if (parse_backup(text, &c)) {
+            uint32_t h = 2166136261u;                     // FNV-1a
+            for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)text[i]) * 16777619u;
+            best = c;
+            best_time = st.st_mtime;
+            best_hash = h;
+            have = true;
+        }
+        free(text);
+    }
+    closedir(dir);
+    if (!have) return force ? "No setup file on the SD card" : NULL;
+
+    nvs_handle_t h;
+    uint32_t old = 0;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return "Could not save settings";
+    nvs_get_u32(h, NVS_HASH_KEY, &old);
+    if (!force && old == best_hash) { nvs_close(h); return NULL; }   // keep changes made on the watch
+    nvs_set_u32(h, NVS_HASH_KEY, best_hash);
+    nvs_commit(h);
+    nvs_close(h);
+    s_cfg = best;
+    cfg_save();
+    return "Settings loaded from SD";
 }
 
 // ---------------------------------------------------------------- radio
@@ -277,6 +414,21 @@ static void done_cb(lv_event_t *e) {
     if (s_setup) { lv_obj_delete_async(s_setup); s_setup = NULL; }
 }
 
+static void note(const char *msg) {
+    if (!msg) return;
+    s_note = msg;
+    s_note_until = esp_timer_get_time() + 4000000;
+}
+
+static void load_cb(lv_event_t *e) {
+    (void)e;
+    drive(M_STOP);
+    note(sd_load(true));
+    refresh();
+    // The message line is under this panel, so close it to show the result.
+    if (s_setup) { lv_obj_delete_async(s_setup); s_setup = NULL; }
+}
+
 static void setup_cb(lv_event_t *e) {
     (void)e;
     if (s_setup) return;
@@ -301,7 +453,8 @@ static void setup_cb(lv_event_t *e) {
     button(s_setup, 30, 282, 80, 56, "-", gap_cb, -10);
     s_gap_lbl = text(s_setup, 115, 298, 180, &lv_font_montserrat_20);
     button(s_setup, 300, 282, 80, 56, "+", gap_cb, 10);
-    button(s_setup, 110, 352, 190, 56, "DONE", done_cb, 0);
+    button(s_setup, 50, 352, 150, 56, "LOAD SD", load_cb, 0);
+    button(s_setup, 210, 352, 150, 56, "DONE", done_cb, 0);
     refresh();
 }
 
@@ -310,7 +463,7 @@ static void ui_timer_cb(lv_timer_t *t) {
     lv_obj_t *st = apps_status_label();
     if (!st) return;
     lv_label_set_text(st, !s_link_ok ? "RADIO ERROR" : (s_linked ? "LINKED" : "SEARCHING"));
-    const char *msg = "";
+    const char *msg = esp_timer_get_time() < s_note_until ? s_note : "";
     if (s_linked && !(s_flags & SERVO_STATUS_DRIVE_OK)) msg = "Update the board firmware";
     else if (s_linked && (s_flags & SERVO_STATUS_NO_WHEEL)) msg = "A wheel pin has no 360 servo: see SETUP";
     lv_label_set_text(s_info, msg);
@@ -333,6 +486,8 @@ void apps_open_servocar(lv_event_t *e) {
     if (!root) return;
 
     cfg_load();
+    s_note_until = 0;
+    note(sd_load(false));
     s_move = M_STOP; s_test_wheel = -1; s_linked = false; s_status_new = false; s_flags = 0; s_setup = NULL;
 
     for (int i = 0; i < 3; i++) s_scope_btn[i] = button(root, 17 + i * 127, 82, 122, 46, SCOPE[i], scope_cb, i);
